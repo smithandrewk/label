@@ -37,6 +37,9 @@ export class Labeler {
   private yLo = -1;
   private yHi = 1;
   private autoscale = false;
+  private stacked = false;
+  private chLo: number[] = [];
+  private chHi: number[] = [];
   private sel: string | null = null;
   private curLabel = "";
   private drawMode = false;
@@ -119,6 +122,7 @@ export class Labeler {
     this.tiles.want(rec.levels - 1, 0);
     this.v0 = 0;
     this.v1 = rec.n_samples;
+    this.stacked = rec.channels.length > 3;
     q<HTMLElement>(".t-sub").textContent = `${rec.subject}`;
     q<HTMLElement>(".t-name").textContent = rec.name;
     q<HTMLElement>(".t-meta").textContent =
@@ -332,24 +336,30 @@ export class Labeler {
     const spp = (this.v1 - this.v0) / px;
     const col = this.columns(this.v0, this.v1, px);
 
-    // y range: whole recording from the top tile, or the visible columns when autoscaling
+    // y ranges per channel: whole recording from the top tile, or the visible columns when autoscaling
     const top = this.tiles.peek(this.rec.levels - 1, 0);
-    let ylo = Infinity, yhi = -Infinity;
+    const clo = Array(c).fill(Infinity), chi = Array(c).fill(-Infinity);
     if (this.autoscale) {
-      for (let i = 0; i < col.lo.length; i++) { if (col.lo[i] < ylo) ylo = col.lo[i]; if (col.hi[i] > yhi) yhi = col.hi[i]; }
+      for (let i = 0; i < col.lo.length; i++) { const ch = i % c; if (col.lo[i] < clo[ch]) clo[ch] = col.lo[i]; if (col.hi[i] > chi[ch]) chi[ch] = col.hi[i]; }
     } else if (top) {
       const lvl0 = this.rec.levels === 1;
       for (let i = 0; i < top.length; i++) {
-        const v = top[i];
-        if (lvl0 || i % 2 === 0) { if (v < ylo) ylo = v; }
-        if (lvl0 || i % 2 === 1) { if (v > yhi) yhi = v; }
+        const v = top[i], ch = lvl0 ? i % c : Math.floor(i / 2) % c;
+        if ((lvl0 || i % 2 === 0) && v < clo[ch]) clo[ch] = v;
+        if ((lvl0 || i % 2 === 1) && v > chi[ch]) chi[ch] = v;
       }
     }
-    if (isFinite(ylo) && isFinite(yhi)) {
-      const pad = (yhi - ylo) * 0.04 || 1;
-      this.yLo = ylo - pad; this.yHi = yhi + pad;
+    if (clo.every(isFinite) && chi.every(isFinite)) {
+      this.chLo = clo.map((v, i) => v - ((chi[i] - v) * 0.04 || 1));
+      this.chHi = chi.map((v, i) => v + ((v - clo[i]) * 0.04 || 1));
+      this.yLo = Math.min(...this.chLo); this.yHi = Math.max(...this.chHi);
     }
-    const yOf = (v: number) => ph - ((v - this.yLo) / (this.yHi - this.yLo)) * (ph - 4) - 2;
+    const bandH = this.stacked ? ph / c : ph;
+    const yOf = (v: number, ch: number) => {
+      const lo = this.stacked ? this.chLo[ch] ?? this.yLo : this.yLo, hi = this.stacked ? this.chHi[ch] ?? this.yHi : this.yHi;
+      const base = this.stacked ? (ch + 1) * bandH : ph;
+      return base - ((v - lo) / (hi - lo)) * (bandH - 4) - 2;
+    };
 
     // my events as bands behind the signal
     for (const e of this.events.values()) {
@@ -379,7 +389,7 @@ export class Labeler {
         for (let s = Math.max(0, Math.floor(this.v0) - 1); s <= Math.min(this.rec.n_samples - 1, Math.ceil(this.v1) + 1); s++) {
           const arr = this.tiles.peek(0, Math.floor(s / T));
           if (!arr) { first = true; continue; }
-          const v = arr[(s % T) * c + ch], x = this.xOf(s), y = yOf(v);
+          const v = arr[(s % T) * c + ch], x = this.xOf(s), y = yOf(v, ch);
           if (first) { g.moveTo(x, y); first = false; } else g.lineTo(x, y);
         }
         g.stroke();
@@ -387,7 +397,7 @@ export class Labeler {
           g.fillStyle = this.colors[`c${ch % 6}`];
           for (let s = Math.max(0, Math.floor(this.v0)); s <= Math.min(this.rec.n_samples - 1, Math.ceil(this.v1)); s++) {
             const arr = this.tiles.peek(0, Math.floor(s / T)); if (!arr) continue;
-            g.fillRect(this.xOf(s) - 1.5, yOf(arr[(s % T) * c + ch]) - 1.5, 3, 3);
+            g.fillRect(this.xOf(s) - 1.5, yOf(arr[(s % T) * c + ch], ch) - 1.5, 3, 3);
           }
         }
       }
@@ -401,13 +411,23 @@ export class Labeler {
           if (a !== a) { pLo = pHi = NaN; continue; }
           // join to the previous column so the trace has no gaps
           if (pHi === pHi) { if (pHi < a) a = pHi; if (pLo > b) b = pLo; }
-          const y1 = yOf(b), y2 = yOf(a);
+          const y1 = yOf(b, ch), y2 = yOf(a, ch);
           g.fillRect(x * kx, y1, Math.max(kx, 1), Math.max(1, y2 - y1));
           pLo = col.lo[x * c + ch]; pHi = col.hi[x * c + ch];
         }
         g.globalAlpha = 1;
       }
     }
+
+    // channel names (and band rules when stacked)
+    g.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    g.textBaseline = "top";
+    this.rec.channels.forEach((name, ch) => {
+      const y = this.stacked ? ch * bandH : 0;
+      if (this.stacked && ch) { g.fillStyle = this.colors.rule; g.fillRect(0, y, W, 1); }
+      g.fillStyle = this.colors[`c${ch % 6}`];
+      g.fillText(name, this.stacked ? 6 : 6 + ch * 28, y + 4);
+    });
 
     // time axis
     g.fillStyle = this.colors.rule; g.fillRect(0, ph, W, 1);
@@ -474,13 +494,16 @@ export class Labeler {
     const o = this.overview, g = this.fit(o), W = o.clientWidth, H = o.clientHeight, c = this.rec.channels.length;
     g.clearRect(0, 0, W, H);
     const col = this.columns(0, this.rec.n_samples, Math.max(1, Math.round(W)), this.rec.levels - 1);
-    const yOf = (v: number) => (H - 8) - ((v - this.yLo) / (this.yHi - this.yLo)) * (H - 12);
+    const yOf = (v: number, ch: number) => {
+      const lo = this.chLo[ch] ?? this.yLo, hi = this.chHi[ch] ?? this.yHi;
+      return (H - 8) - ((v - lo) / (hi - lo)) * (H - 12);
+    };
     for (let ch = 0; ch < c; ch++) {
       g.fillStyle = this.colors[`c${ch % 6}`]; g.globalAlpha = 0.55;
       for (let x = 0; x < W; x++) {
         const a = col.lo[x * c + ch], b = col.hi[x * c + ch];
         if (a !== a) continue;
-        g.fillRect(x, yOf(b), 1, Math.max(1, yOf(a) - yOf(b)));
+        g.fillRect(x, yOf(b, ch), 1, Math.max(1, yOf(a, ch) - yOf(b, ch)));
       }
     }
     g.globalAlpha = 1;
@@ -515,7 +538,7 @@ export class Labeler {
     const st = this.showStats
       ? ` · level ${level}${sharp ? "" : " (loading)"} · first frame ${this.stats.firstFrame.toFixed(0)} ms · sharp ${this.stats.sharp.toFixed(0)} ms · frame ${avg(this.stats.frames).toFixed(1)} ms`
       : "";
-    this.status.textContent = `view ${fmtDur(span)} · label ${this.curLabel || "none"}${this.drawMode ? " · DRAW" : ""}${this.autoscale ? " · autoscale" : ""}${selTxt} · ${save}${st}`;
+    this.status.textContent = `view ${fmtDur(span)} · label ${this.curLabel || "none"}${this.drawMode ? " · DRAW" : ""}${this.autoscale ? " · autoscale" : ""}${this.stacked ? " · stacked" : ""}${selTxt} · ${save}${st}`;
   }
 
   // ------------------------------------------------------------ pointer
@@ -799,6 +822,7 @@ export class Labeler {
     else if (k === "j") this.act("next");
     else if (k === "k") this.act("prev");
     else if (k === "a") this.autoscale = !this.autoscale;
+    else if (k === "l") this.stacked = !this.stacked;
     else if (k === "d") this.act("draw");
     else if (k === "s") this.showStats = !this.showStats;
     else if (k === "?") this.act("help");
@@ -828,7 +852,8 @@ const HELP = `<h3>Keys</h3><dl>
 <dt>c &nbsp; C</dt><dd>copy selected into your layer; copy every visible event of that layer</dd>
 <dt>u &nbsp; U</dt><dd>undo, redo (also ⌘Z, ⇧⌘Z)</dd>
 <dt>j &nbsp; k</dt><dd>next, previous recording</dd>
-<dt>a &nbsp; d &nbsp; s</dt><dd>autoscale y; draw mode for touch; speed readout</dd>
+<dt>a &nbsp; l</dt><dd>autoscale y to the view; stack channels in their own bands or overlay them</dd>
+<dt>d &nbsp; s</dt><dd>draw mode for touch; speed readout</dd>
 <dt>Esc</dt><dd>deselect, then back to the list</dd></dl>`;
 
 function niceStep(raw: number) {
