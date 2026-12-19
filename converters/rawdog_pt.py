@@ -28,7 +28,7 @@ RATE = 50.0
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("root", type=Path)
-    p.add_argument("participants", nargs="+")
+    p.add_argument("participants", nargs="+", help="P05 for a whole folder, P13/32 for one file")
     p.add_argument("--dataset", default="smoking")
     p.add_argument("--data")
     p.add_argument("--allow-duplicate", action="store_true")
@@ -40,7 +40,11 @@ def main(argv=None):
     c = db.connect(s.db_path)
     bad = 0
     for pid in a.participants:
-        files = sorted((a.root / pid).glob("*.pt"), key=lambda f: int(re.sub(r"\D", "", f.stem) or 0))
+        if "/" in pid:  # a single file, e.g. P13/32
+            pid, stem = pid.split("/")
+            files = [a.root / pid / f"{stem}.pt"]
+        else:
+            files = sorted((a.root / pid).glob("*.pt"), key=lambda f: int(re.sub(r"\D", "", f.stem) or 0))
         for f in files:
             obj = load(f)
             X, y = obj["X"], np.asarray(obj["y"])
