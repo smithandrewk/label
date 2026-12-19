@@ -49,6 +49,9 @@ def load(path: str | Path) -> object:
         stype, key, numel = storage
         base = storage_array(stype, key, numel)
         item = base.dtype.itemsize
+        reach = offset + sum((n - 1) * st for n, st in zip(size, stride) if n > 0)
+        if offset < 0 or any(st < 0 for st in stride) or (0 not in size and reach >= numel):
+            raise ValueError(f"{path}: tensor layout reaches past its storage")
         return np.lib.stride_tricks.as_strided(base[offset:], shape=tuple(size),
                                                strides=tuple(s * item for s in stride), writeable=False)
 

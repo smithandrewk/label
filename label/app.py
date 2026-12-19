@@ -158,7 +158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def copy_events(rec_id: str, body: CopyRequest):
         c = conn()
         try:
-            return events.copy(c, body.event_ids, s.user)
+            return events.copy(c, rec_id, body.event_ids, s.user)
         finally:
             c.close()
 

@@ -78,7 +78,7 @@ def main(argv=None):
 
     i = sub.add_parser("ingest", help="ingest recording directories (recording.json + signal.npy)")
     i.add_argument("paths", nargs="+")
-    i.add_argument("--allow-duplicate", action="store_true")
+    i.add_argument("--allow-duplicate", action="store_true", help="admit a re-cut copy (never an identical one)")
     i.set_defaults(fn=cmd_ingest)
 
     v = sub.add_parser("serve")

@@ -14,6 +14,7 @@ when start.ns is a real unix time, "synthetic" when the source had no clock.
 Duplicates: an identical signal is never stored twice. A signal whose opening
 samples match an existing recording (a copy cut to a different length) is
 refused unless allow_duplicate is set, and then it is stored with duplicate_of.
+allow_duplicate never admits an identical signal: a second copy adds nothing.
 """
 from __future__ import annotations
 
@@ -73,6 +74,9 @@ def ingest(conn, root: Path, header: dict, signal: np.ndarray, by: str,
     if signal.ndim != 2 or signal.shape[0] == 0:
         raise ValueError(f"signal must be (n_samples, n_channels), got {signal.shape}")
     check_header(header, signal.shape[1])
+    for s in range(0, signal.shape[0], CHUNK):
+        if not np.isfinite(signal[s:s + CHUNK]).all():
+            raise ValueError("signal has NaN or infinite samples; fill or cut them before ingest")
     sha, fp = _hashes(signal)
 
     same = conn.execute("SELECT * FROM recordings WHERE sha256=?", (sha,)).fetchone()

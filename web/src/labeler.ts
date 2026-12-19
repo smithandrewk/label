@@ -643,7 +643,13 @@ export class Labeler {
     const m = this.mode;
     if (m.kind === "pinch") { if (this.pointers.size === 0) this.mode = { kind: "idle" }; return; }
     this.mode = { kind: "idle" };
-    if (cancel) { this.invalidate(); return; }
+    if (cancel) {
+      if ((m.kind === "move" || m.kind === "resize") && this.stash) {
+        const ev = this.events.get(m.id);
+        if (ev) { ev.start_ns = this.stash.start_ns; ev.end_ns = this.stash.end_ns; }
+      }
+      this.invalidate(); return;
+    }
     if (m.kind === "pan" && !m.moved) {
       this.sel = m.tapEv ? m.tapEv.id : null;
     } else if (m.kind === "create") {
