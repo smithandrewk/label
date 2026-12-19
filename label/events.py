@@ -114,14 +114,14 @@ def create(conn, rec_id: str, user: str, label: str, start_ns: int, end_ns: int,
         return insert(conn, rec_id, user, label, start_ns, end_ns, note, user)
 
 
-def copy(conn, event_ids: list[str], user: str) -> list[dict]:
-    """Copy events (from any source) into the user's layer, in one transaction."""
+def copy(conn, rec_id: str, event_ids: list[str], user: str) -> list[dict]:
+    """Copy events (from any source) of one recording into the user's layer, in one transaction."""
     out = []
     with tx(conn):
         for eid in event_ids:
             src = get(conn, eid)
-            if src is None or src["deleted"]:
-                raise NotFound(f"event {eid}")
+            if src is None or src["deleted"] or src["recording_id"] != rec_id:
+                raise NotFound(f"event {eid} in recording {rec_id}")
             out.append(insert(conn, src["recording_id"], user, src["label"], src["start_ns"],
                               src["end_ns"], src["note"], user))
     return out

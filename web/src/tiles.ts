@@ -9,7 +9,7 @@ export class Tiles {
   private cache = new Map<string, Float32Array>();
   private inflight = new Set<string>();
   private queue: string[] = [];
-  private failed = new Set<string>();
+  private failed = new Map<string, number>(); // key -> time it may be retried
   readonly binsPerLevel: number[];
 
   constructor(
@@ -38,7 +38,9 @@ export class Tiles {
     if (level < 0 || level >= this.levels || index < 0) return;
     if (index * this.tileSize >= this.binsPerLevel[level]) return;
     const k = this.key(level, index);
-    if (this.cache.has(k) || this.inflight.has(k) || this.failed.has(k)) return;
+    if (this.cache.has(k) || this.inflight.has(k)) return;
+    const retryAt = this.failed.get(k);
+    if (retryAt !== undefined && performance.now() < retryAt) return;
     const at = this.queue.indexOf(k);
     if (at >= 0) this.queue.splice(at, 1);
     this.queue.push(k);
@@ -61,11 +63,21 @@ export class Tiles {
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
         .then((buf) => {
           this.cache.set(k, new Float32Array(buf));
-          if (this.cache.size > MAX_TILES) this.cache.delete(this.cache.keys().next().value!);
+          this.failed.delete(k);
+          this.evict();
           this.onLoad();
         })
-        .catch(() => this.failed.add(k))
+        .catch(() => { this.failed.set(k, performance.now() + 2000); setTimeout(() => this.onLoad(), 2100); })
         .finally(() => { this.inflight.delete(k); this.pump(); });
+    }
+  }
+
+  /** Drop the least recently used tiles, never the coarsest one (overview and y range need it). */
+  private evict() {
+    const pinned = this.key(this.levels - 1, 0);
+    for (const k of this.cache.keys()) {
+      if (this.cache.size <= MAX_TILES) break;
+      if (k !== pinned) this.cache.delete(k);
     }
   }
 

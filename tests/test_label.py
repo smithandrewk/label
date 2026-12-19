@@ -125,7 +125,10 @@ def test_other_sources_are_read_only(env):
     sr = events.for_recording(c, r.id)[0]
     with pytest.raises(events.Forbidden):
         events.update(c, sr["id"], 1, "tester", start_ns=1)
-    mine = events.copy(c, [sr["id"]], "tester")
+    mine = events.copy(c, r.id, [sr["id"]], "tester")
+    other = ingest(c, s.rec_root, header("b"), synth(5000, seed=9), "t")
+    with pytest.raises(events.NotFound):  # an event only copies within its own recording
+        events.copy(c, other.id, [sr["id"]], "tester")
     assert mine[0]["source"] == "tester" and mine[0]["start_ns"] == 0
 
 
@@ -208,3 +211,58 @@ def test_http_ingest(tmp_path):
     again = client.post("/api/ingest", data={"header": json.dumps(header("h2"))},
                         files={"signal": ("signal.npy", buf.getvalue())})
     assert again.status_code == 409
+
+
+def test_non_finite_signal_refused(env):
+    s, c = env
+    sig = synth(3000)
+    sig[1234, 1] = np.nan
+    with pytest.raises(ValueError, match="NaN"):
+        ingest(c, s.rec_root, header("nan"), sig, "t")
+    assert list(s.rec_root.iterdir()) == []
+
+
+def test_ptfile_refuses_code(tmp_path):
+    """A .pt whose pickle names anything but tensors and dicts must not load."""
+    import os
+    import pickle
+    import zipfile
+    from label.ptfile import load
+
+    class Evil:
+        def __reduce__(self):
+            return (os.system, ("echo pwned",))
+
+    p = tmp_path / "evil.pt"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("archive/data.pkl", pickle.dumps(Evil(), protocol=2))
+    with pytest.raises(pickle.UnpicklingError):
+        load(p)
+
+
+def test_restore_and_labels_over_http(tmp_path):
+    s = Settings(tmp_path, "tester")
+    client = TestClient(create_app(s))
+    c = db.connect(s.db_path)
+    r = ingest(c, s.rec_root, header("a"), synth(5000), "t")
+    e = client.post(f"/api/recordings/{r.id}/events", json={"label": "smoking", "start_ns": 0, "end_ns": 10**9}).json()
+    client.post(f"/api/events/{e['id']}/delete", json={"version": 1})
+    back = client.post(f"/api/events/{e['id']}/restore", json={"version": 2})
+    assert back.status_code == 200 and back.json()["deleted"] is False
+    labels = client.post("/api/labels", json={"dataset": "test", "name": "puff"}).json()
+    assert [l["name"] for l in labels] == ["smoking", "puff"]
+    end = events.duration_ns(c.execute("SELECT * FROM recordings").fetchone())
+    ok = client.post(f"/api/recordings/{r.id}/events", json={"label": "puff", "start_ns": end - 10**8, "end_ns": end})
+    past = client.post(f"/api/recordings/{r.id}/events", json={"label": "puff", "start_ns": end - 10**8, "end_ns": end + 1})
+    assert ok.status_code == 201 and past.status_code == 422
+
+
+def test_partial_tile_at_upper_level(tmp_path):
+    n = 8 * 1024 * 3 + 77  # level 1 has 3 full tiles and a partial one
+    sig = synth(n, 2)
+    write_recording(tmp_path / "r", sig)
+    st = Store(tmp_path)
+    body, count = st.tile("r", 1, 3, n, 2)
+    assert count == math.ceil(n / 8) - 3 * TILE
+    got = np.frombuffer(body, np.float32).reshape(-1, 2, 2)
+    assert np.array_equal(got[-1, :, 1], sig[(math.ceil(n / 8) - 1) * 8:].max(axis=0))
