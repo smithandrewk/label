@@ -1,0 +1,851 @@
+import { api, ApiError, Ev, Label, Recording } from "./api";
+import { FANOUT, Tiles } from "./tiles";
+
+// View coordinates are samples (floats). Event times are ns from recording start.
+type Mode =
+  | { kind: "idle" }
+  | { kind: "pan"; x0: number; v0: number; moved: boolean; tapEv: Ev | null }
+  | { kind: "create"; x0: number; s0: number; s1: number }
+  | { kind: "move"; id: string; x0: number; s0: number; s1: number; moved: boolean }
+  | { kind: "resize"; id: string; edge: "start" | "end" }
+  | { kind: "pinch" }
+  | { kind: "overview" };
+
+type Op =
+  | { t: "create"; id: string }
+  | { t: "update"; id: string; before: Fields; after: Fields }
+  | { t: "delete"; id: string }
+  | { t: "copy"; ids: string[] };
+type Fields = { label: string; start_ns: number; end_ns: number };
+
+const AXIS_H = 22;
+const LANE_H = 24;
+const MIN_SPAN = 16; // samples
+
+export interface LabelerHooks { neighbor: (dir: 1 | -1) => string | null; back: () => void }
+
+export class Labeler {
+  private rec!: Recording;
+  private tiles!: Tiles;
+  private events = new Map<string, Ev>();
+  private labels: Label[] = [];
+  private user = "";
+  private rate = 1;
+  private nsPerSample = 1;
+  private v0 = 0;
+  private v1 = 1;
+  private yLo = -1;
+  private yHi = 1;
+  private autoscale = false;
+  private sel: string | null = null;
+  private curLabel = "";
+  private drawMode = false;
+  private mode: Mode = { kind: "idle" };
+  private pointers = new Map<number, { x: number; y: number }>();
+  private pinch0: { d: number; mid: number; v0: number; v1: number } | null = null;
+  private undoStack: Op[] = [];
+  private redoStack: Op[] = [];
+  private saving = 0;
+  private dirty = true;
+  private raf = 0;
+  private colors: Record<string, string> = {};
+  private stats = { opened: 0, firstFrame: 0, sharp: 0, frames: [] as number[] };
+  private showStats = false;
+  private disposed = false;
+
+  private root: HTMLElement;
+  private overview!: HTMLCanvasElement;
+  private main!: HTMLCanvasElement;
+  private status!: HTMLElement;
+  private chips!: HTMLElement;
+  private toast!: HTMLElement;
+  private help!: HTMLElement;
+  private ro!: ResizeObserver;
+  private onKeyBound = (e: KeyboardEvent) => this.onKey(e);
+  private themeMq = matchMedia("(prefers-color-scheme: dark)");
+  private onTheme = () => { this.readColors(); this.invalidate(); };
+
+  constructor(root: HTMLElement, private hooks: LabelerHooks) { this.root = root; }
+
+  async open(id: string) {
+    this.stats.opened = performance.now();
+    this.root.innerHTML = `<div class="lab">
+      <header class="bar">
+        <button data-act="back" title="All recordings (Esc twice)">←</button>
+        <div class="title"><b class="t-sub"></b> <span class="t-name"></span> <span class="t-meta"></span></div>
+        <div class="spacer"></div>
+        <button data-act="prev" title="Previous recording (k)">‹</button>
+        <button data-act="next" title="Next recording (j)">›</button>
+        <button data-act="help" title="Keys (?)">?</button>
+      </header>
+      <canvas class="overview"></canvas>
+      <canvas class="main"></canvas>
+      <div class="tools">
+        <div class="chips"></div>
+        <div class="spacer"></div>
+        <button data-act="draw" title="Touch: drag draws an event">Draw</button>
+        <button data-act="copy" title="Copy selected into your layer (c)">Copy</button>
+        <button data-act="copyvis" title="Copy every visible event of that layer into yours (C)">Copy visible</button>
+        <button data-act="del" title="Delete (Del)">Delete</button>
+        <button data-act="undo" title="Undo (u)">Undo</button>
+        <button data-act="redo" title="Redo (U)">Redo</button>
+        <button data-act="fit" title="Whole recording (0)">Fit</button>
+      </div>
+      <footer class="status"></footer>
+      <div class="toast" hidden></div>
+      <div class="help" hidden></div>
+    </div>`;
+    const q = <T extends Element>(s: string) => this.root.querySelector(s) as T;
+    this.overview = q(".overview");
+    this.main = q(".main");
+    this.status = q(".status");
+    this.chips = q(".chips");
+    this.toast = q(".toast");
+    this.help = q(".help");
+    this.help.innerHTML = HELP;
+    this.root.querySelectorAll<HTMLButtonElement>("button[data-act]").forEach((b) =>
+      b.addEventListener("click", () => this.act(b.dataset.act!)));
+
+    const rec = await api.recording(id);
+    if (this.disposed) return;
+    this.rec = rec;
+    this.user = rec.user;
+    this.rate = rec.sample_rate_hz;
+    this.nsPerSample = 1e9 / this.rate;
+    this.labels = rec.labels;
+    this.curLabel = this.labels[0]?.name ?? "";
+    rec.events.forEach((e) => this.events.set(e.id, e));
+    this.tiles = new Tiles(rec.id, rec.n_samples, rec.channels.length, rec.levels, rec.tile, () => this.invalidate());
+    this.tiles.want(rec.levels - 1, 0);
+    this.v0 = 0;
+    this.v1 = rec.n_samples;
+    q<HTMLElement>(".t-sub").textContent = `${rec.subject}`;
+    q<HTMLElement>(".t-name").textContent = rec.name;
+    q<HTMLElement>(".t-meta").textContent =
+      `${fmtDur(rec.n_samples / this.rate)} · ${this.rate} Hz · ${rec.channels.join(" ")}` +
+      (rec.clock === "synthetic" ? " · no clock" : "") + (rec.duplicate_of ? " · DUPLICATE" : "");
+    this.renderChips();
+    this.readColors();
+    this.bind();
+    this.invalidate();
+  }
+
+  dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    window.removeEventListener("keydown", this.onKeyBound);
+    this.themeMq.removeEventListener("change", this.onTheme);
+    this.ro?.disconnect();
+  }
+
+  // ------------------------------------------------------------ setup
+
+  private bind() {
+    window.addEventListener("keydown", this.onKeyBound);
+    this.themeMq.addEventListener("change", this.onTheme);
+    this.ro = new ResizeObserver(() => this.invalidate());
+    this.ro.observe(this.main);
+    this.ro.observe(this.overview);
+    const m = this.main;
+    m.addEventListener("pointerdown", (e) => this.down(e));
+    m.addEventListener("pointermove", (e) => this.move(e));
+    m.addEventListener("pointerup", (e) => this.up(e));
+    m.addEventListener("pointercancel", (e) => this.up(e, true));
+    m.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
+    m.addEventListener("dblclick", (e) => {
+      const hit = this.hitEvent(e.offsetX, e.offsetY);
+      if (hit) this.zoomTo(hit.ev);
+    });
+    const o = this.overview;
+    const ovGo = (e: PointerEvent) => {
+      const s = (e.offsetX / o.clientWidth) * this.rec.n_samples;
+      const span = this.v1 - this.v0;
+      this.setView(s - span / 2, s + span / 2);
+    };
+    o.addEventListener("pointerdown", (e) => { o.setPointerCapture(e.pointerId); this.mode = { kind: "overview" }; ovGo(e); });
+    o.addEventListener("pointermove", (e) => { if (this.mode.kind === "overview") ovGo(e); });
+    o.addEventListener("pointerup", () => { this.mode = { kind: "idle" }; });
+  }
+
+  private readColors() {
+    const cs = getComputedStyle(document.documentElement);
+    for (const k of ["c0", "c1", "c2", "c3", "c4", "c5", "ink", "faint", "rule", "grid", "paper", "sel", "accent"])
+      this.colors[k] = cs.getPropertyValue(`--${k}`).trim() || "#888";
+  }
+
+  private renderChips() {
+    this.chips.innerHTML = "";
+    this.labels.forEach((l, i) => {
+      const b = document.createElement("button");
+      b.className = "chip" + (l.name === this.curLabel ? " on" : "");
+      b.style.setProperty("--chip", l.color);
+      b.innerHTML = `<span class="k">${i + 1}</span>${esc(l.name)}`;
+      b.addEventListener("click", () => this.pickLabel(i));
+      this.chips.appendChild(b);
+    });
+    const add = document.createElement("button");
+    add.className = "chip add";
+    add.textContent = "+ label";
+    add.addEventListener("click", () => this.addLabelInline(add));
+    this.chips.appendChild(add);
+  }
+
+  private addLabelInline(btn: HTMLButtonElement) {
+    const input = document.createElement("input");
+    input.className = "chip-input";
+    input.placeholder = "new label";
+    btn.replaceWith(input);
+    input.focus();
+    const done = async (save: boolean) => {
+      const name = input.value.trim();
+      if (save && name) {
+        this.labels = await api.addLabel(this.rec.dataset, name);
+        this.curLabel = name;
+      }
+      this.renderChips();
+    };
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") done(true);
+      if (e.key === "Escape") done(false);
+    });
+    input.addEventListener("blur", () => done(false));
+  }
+
+  // ------------------------------------------------------------ geometry
+
+  private get W() { return this.main.clientWidth; }
+  private get H() { return this.main.clientHeight; }
+  private sources(): string[] {
+    const s = new Set<string>([this.user]);
+    for (const e of this.events.values()) if (!e.deleted) s.add(e.source);
+    return [this.user, ...[...s].filter((x) => x !== this.user).sort()];
+  }
+  private plotH() { return Math.max(60, this.H - AXIS_H - this.sources().length * LANE_H); }
+  private xOf(s: number) { return ((s - this.v0) / (this.v1 - this.v0)) * this.W; }
+  private sOf(x: number) { return this.v0 + (x / this.W) * (this.v1 - this.v0); }
+  private sOfNs(ns: number) { return ns / this.nsPerSample; }
+  private nsOfS(s: number) { return Math.round(Math.round(s) * this.nsPerSample); }
+  private laneAt(y: number): string | null {
+    const top = this.plotH() + AXIS_H;
+    if (y < top) return null;
+    return this.sources()[Math.floor((y - top) / LANE_H)] ?? null;
+  }
+  private color(label: string) { return this.labels.find((l) => l.name === label)?.color ?? "#888"; }
+
+  setView(a: number, b: number) {
+    let span = Math.max(MIN_SPAN, Math.min(b - a, this.rec.n_samples));
+    let lo = a + (b - a - span) / 2;
+    lo = Math.max(0, Math.min(lo, this.rec.n_samples - span));
+    this.v0 = lo;
+    this.v1 = lo + span;
+    this.invalidate();
+  }
+  private zoomAt(s: number, factor: number) {
+    this.setView(s - (s - this.v0) * factor, s + (this.v1 - s) * factor);
+  }
+  private zoomTo(e: Ev) {
+    const a = this.sOfNs(e.start_ns), b = this.sOfNs(e.end_ns), pad = (b - a) * 0.25 + 10;
+    this.setView(a - pad, b + pad);
+  }
+
+  // ------------------------------------------------------------ drawing
+
+  invalidate() {
+    this.dirty = true;
+    if (!this.raf) this.raf = requestAnimationFrame(() => { this.raf = 0; if (this.dirty) this.draw(); });
+  }
+
+  private fit(c: HTMLCanvasElement) {
+    const dpr = devicePixelRatio || 1;
+    const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const g = c.getContext("2d")!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return g;
+  }
+
+  /** Per-pixel-column min/max for every channel over [v0, v1) at width px, from the best tiles on hand. */
+  private columns(v0: number, v1: number, px: number, fixed?: number) {
+    const c = this.rec.channels.length;
+    const lo = new Float32Array(px * c).fill(NaN), hi = new Float32Array(px * c).fill(NaN);
+    const spp = (v1 - v0) / px;
+    const want = fixed ?? Math.max(0, Math.min(this.rec.levels - 1, Math.floor(Math.log(Math.max(spp, 1)) / Math.log(FANOUT))));
+    let sharp = true;
+    const T = this.rec.tile;
+    const needed = new Set<string>();
+    if (fixed === undefined) {
+    // request what the view needs at the wanted level, plus one tile either side
+    const B = FANOUT ** want;
+    const t0 = Math.floor(Math.floor(v0 / B) / T) - 1, t1 = Math.floor(Math.ceil(v1 / B) / T) + 1;
+    for (let t = t1; t >= t0; t--) { this.tiles.want(want, t); needed.add(this.tiles.keyOf(want, t)); }
+    for (let k = want + 1; k < this.rec.levels; k++) {
+      const Bk = FANOUT ** k;
+      for (let t = Math.floor(Math.floor(v0 / Bk) / T); t <= Math.floor(Math.ceil(v1 / Bk) / T); t++) {
+        needed.add(this.tiles.keyOf(k, t));
+      }
+    }
+    this.tiles.retain(needed);
+    }
+
+    for (let x = 0; x < px; x++) {
+      const s0 = v0 + x * spp, s1 = s0 + spp;
+      let done = false;
+      for (let k = want; k < this.rec.levels && !done; k++) {
+        const Bk = FANOUT ** k, nb = this.tiles.binsPerLevel[k];
+        const b0 = Math.max(0, Math.floor(s0 / Bk)), b1 = Math.min(nb, Math.max(Math.floor(s0 / Bk) + 1, Math.ceil(s1 / Bk)));
+        if (b0 >= nb || b1 <= 0) { done = true; break; }
+        let ok = true;
+        let tileIdx = -1, arr: Float32Array | undefined;
+        for (let b = b0; b < b1; b++) {
+          const ti = Math.floor(b / T);
+          if (ti !== tileIdx) { tileIdx = ti; arr = this.tiles.peek(k, ti); if (k === want && fixed === undefined) this.tiles.want(k, ti); }
+          if (!arr) { ok = false; break; }
+          const o = b - ti * T;
+          for (let ch = 0; ch < c; ch++) {
+            const a = k === 0 ? arr[o * c + ch] : arr[(o * c + ch) * 2];
+            const z = k === 0 ? a : arr[(o * c + ch) * 2 + 1];
+            const i = x * c + ch;
+            if (!(lo[i] <= a)) lo[i] = a;
+            if (!(hi[i] >= z)) hi[i] = z;
+          }
+        }
+        if (ok) done = true;
+        else {
+          for (let ch = 0; ch < c; ch++) { lo[x * c + ch] = NaN; hi[x * c + ch] = NaN; }
+          sharp = false;
+        }
+      }
+    }
+    return { lo, hi, sharp, level: want };
+  }
+
+  private draw() {
+    const t0 = performance.now();
+    this.dirty = false;
+    if (!this.rec) return;
+    const W = this.W, H = this.H, ph = this.plotH(), c = this.rec.channels.length;
+    const g = this.fit(this.main);
+    g.clearRect(0, 0, W, H);
+
+    const px = Math.max(1, Math.round(W * Math.min(devicePixelRatio || 1, 2)));
+    const spp = (this.v1 - this.v0) / px;
+    const col = this.columns(this.v0, this.v1, px);
+
+    // y range: whole recording from the top tile, or the visible columns when autoscaling
+    const top = this.tiles.peek(this.rec.levels - 1, 0);
+    let ylo = Infinity, yhi = -Infinity;
+    if (this.autoscale) {
+      for (let i = 0; i < col.lo.length; i++) { if (col.lo[i] < ylo) ylo = col.lo[i]; if (col.hi[i] > yhi) yhi = col.hi[i]; }
+    } else if (top) {
+      const lvl0 = this.rec.levels === 1;
+      for (let i = 0; i < top.length; i++) {
+        const v = top[i];
+        if (lvl0 || i % 2 === 0) { if (v < ylo) ylo = v; }
+        if (lvl0 || i % 2 === 1) { if (v > yhi) yhi = v; }
+      }
+    }
+    if (isFinite(ylo) && isFinite(yhi)) {
+      const pad = (yhi - ylo) * 0.04 || 1;
+      this.yLo = ylo - pad; this.yHi = yhi + pad;
+    }
+    const yOf = (v: number) => ph - ((v - this.yLo) / (this.yHi - this.yLo)) * (ph - 4) - 2;
+
+    // my events as bands behind the signal
+    for (const e of this.events.values()) {
+      if (e.deleted || e.source !== this.user) continue;
+      const a = this.xOf(this.sOfNs(e.start_ns)), b = this.xOf(this.sOfNs(e.end_ns));
+      if (b < 0 || a > W) continue;
+      g.fillStyle = this.color(e.label);
+      g.globalAlpha = e.id === this.sel ? 0.2 : 0.1;
+      g.fillRect(a, 0, Math.max(1, b - a), ph);
+      g.globalAlpha = 0.9;
+      g.fillRect(a, 0, 1, ph); g.fillRect(b - 1, 0, 1, ph);
+      g.globalAlpha = 1;
+    }
+    if (this.mode.kind === "create") {
+      const a = this.xOf(Math.min(this.mode.s0, this.mode.s1)), b = this.xOf(Math.max(this.mode.s0, this.mode.s1));
+      g.fillStyle = this.color(this.curLabel); g.globalAlpha = 0.25; g.fillRect(a, 0, b - a, ph); g.globalAlpha = 1;
+    }
+
+    // signal
+    const kx = W / px;
+    if (spp < 1.5 && this.tilesCover0()) {
+      // few enough samples: draw the samples themselves
+      const T = this.rec.tile;
+      for (let ch = 0; ch < c; ch++) {
+        g.strokeStyle = this.colors[`c${ch % 6}`]; g.lineWidth = 1.25; g.beginPath();
+        let first = true;
+        for (let s = Math.max(0, Math.floor(this.v0) - 1); s <= Math.min(this.rec.n_samples - 1, Math.ceil(this.v1) + 1); s++) {
+          const arr = this.tiles.peek(0, Math.floor(s / T));
+          if (!arr) { first = true; continue; }
+          const v = arr[(s % T) * c + ch], x = this.xOf(s), y = yOf(v);
+          if (first) { g.moveTo(x, y); first = false; } else g.lineTo(x, y);
+        }
+        g.stroke();
+        if (spp < 0.15) { // dots once samples are far apart
+          g.fillStyle = this.colors[`c${ch % 6}`];
+          for (let s = Math.max(0, Math.floor(this.v0)); s <= Math.min(this.rec.n_samples - 1, Math.ceil(this.v1)); s++) {
+            const arr = this.tiles.peek(0, Math.floor(s / T)); if (!arr) continue;
+            g.fillRect(this.xOf(s) - 1.5, yOf(arr[(s % T) * c + ch]) - 1.5, 3, 3);
+          }
+        }
+      }
+    } else {
+      for (let ch = 0; ch < c; ch++) {
+        g.fillStyle = this.colors[`c${ch % 6}`];
+        g.globalAlpha = c > 3 ? 0.75 : 0.9;
+        let pLo = NaN, pHi = NaN;
+        for (let x = 0; x < px; x++) {
+          let a = col.lo[x * c + ch], b = col.hi[x * c + ch];
+          if (a !== a) { pLo = pHi = NaN; continue; }
+          // join to the previous column so the trace has no gaps
+          if (pHi === pHi) { if (pHi < a) a = pHi; if (pLo > b) b = pLo; }
+          const y1 = yOf(b), y2 = yOf(a);
+          g.fillRect(x * kx, y1, Math.max(kx, 1), Math.max(1, y2 - y1));
+          pLo = col.lo[x * c + ch]; pHi = col.hi[x * c + ch];
+        }
+        g.globalAlpha = 1;
+      }
+    }
+
+    // time axis
+    g.fillStyle = this.colors.rule; g.fillRect(0, ph, W, 1);
+    g.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    g.textBaseline = "top";
+    const secs = (this.v1 - this.v0) / this.rate;
+    const step = niceStep(secs / Math.max(1, W / 110));
+    const first = Math.ceil(this.v0 / this.rate / step) * step;
+    for (let t = first; t <= this.v1 / this.rate; t += step) {
+      const x = this.xOf(t * this.rate);
+      g.fillStyle = this.colors.grid; g.fillRect(x, 0, 1, ph);
+      g.fillStyle = this.colors.faint; g.fillText(this.fmtTime(t, step), x + 3, ph + 5);
+    }
+
+    // lanes, one per source; yours first
+    const srcs = this.sources();
+    srcs.forEach((src, i) => {
+      const y = ph + AXIS_H + i * LANE_H;
+      g.fillStyle = this.colors.rule; g.fillRect(0, y, W, 1);
+      for (const e of this.events.values()) {
+        if (e.deleted || e.source !== src) continue;
+        const a = this.xOf(this.sOfNs(e.start_ns)), b = this.xOf(this.sOfNs(e.end_ns));
+        if (b < 0 || a > W) continue;
+        g.fillStyle = this.color(e.label);
+        g.globalAlpha = src === this.user ? 0.9 : 0.45;
+        g.fillRect(a, y + 4, Math.max(2, b - a), LANE_H - 8);
+        g.globalAlpha = 1;
+        if (e.id === this.sel) {
+          g.strokeStyle = this.colors.sel; g.lineWidth = 2;
+          g.strokeRect(a - 1, y + 3, Math.max(2, b - a) + 2, LANE_H - 6);
+        }
+      }
+      const name = src === this.user ? `${src} (you)` : `${src} · read only`;
+      g.font = (src === this.user ? "600 " : "") + "11px system-ui, sans-serif";
+      g.textBaseline = "middle";
+      g.fillStyle = this.colors.paper; g.globalAlpha = 0.85;
+      g.fillRect(2, y + 5, g.measureText(name).width + 8, LANE_H - 10);
+      g.globalAlpha = 1;
+      g.fillStyle = src === this.user ? this.colors.ink : this.colors.faint;
+      g.fillText(name, 6, y + LANE_H / 2);
+      g.textBaseline = "top";
+    });
+
+    this.drawOverview();
+
+    const ms = performance.now() - t0;
+    this.stats.frames.push(ms);
+    if (this.stats.frames.length > 60) this.stats.frames.shift();
+    if (!this.stats.firstFrame && top) this.stats.firstFrame = performance.now() - this.stats.opened;
+    if (!this.stats.sharp && col.sharp && top) this.stats.sharp = performance.now() - this.stats.opened;
+    (window as any).__labelStats = { ...this.stats, level: col.level, pending: this.tiles.pending };
+    this.renderStatus(col.level, col.sharp);
+  }
+
+  private tilesCover0() {
+    const T = this.rec.tile;
+    for (let t = Math.floor(Math.max(0, this.v0 - 1) / T); t <= Math.floor(Math.min(this.rec.n_samples - 1, this.v1 + 1) / T); t++) {
+      if (!this.tiles.get(0, t)) return false;
+    }
+    return true;
+  }
+
+  private drawOverview() {
+    const o = this.overview, g = this.fit(o), W = o.clientWidth, H = o.clientHeight, c = this.rec.channels.length;
+    g.clearRect(0, 0, W, H);
+    const col = this.columns(0, this.rec.n_samples, Math.max(1, Math.round(W)), this.rec.levels - 1);
+    const yOf = (v: number) => (H - 8) - ((v - this.yLo) / (this.yHi - this.yLo)) * (H - 12);
+    for (let ch = 0; ch < c; ch++) {
+      g.fillStyle = this.colors[`c${ch % 6}`]; g.globalAlpha = 0.55;
+      for (let x = 0; x < W; x++) {
+        const a = col.lo[x * c + ch], b = col.hi[x * c + ch];
+        if (a !== a) continue;
+        g.fillRect(x, yOf(b), 1, Math.max(1, yOf(a) - yOf(b)));
+      }
+    }
+    g.globalAlpha = 1;
+    const sx = (s: number) => (s / this.rec.n_samples) * W;
+    for (const e of this.events.values()) {
+      if (e.deleted) continue;
+      g.fillStyle = this.color(e.label);
+      g.globalAlpha = e.source === this.user ? 1 : 0.5;
+      const a = sx(this.sOfNs(e.start_ns)), b = sx(this.sOfNs(e.end_ns));
+      g.fillRect(a, e.source === this.user ? H - 4 : H - 7, Math.max(2, b - a), 3);
+    }
+    g.globalAlpha = 1;
+    const a = sx(this.v0), b = sx(this.v1);
+    g.strokeStyle = this.colors.accent; g.lineWidth = 1.5;
+    g.strokeRect(a + 0.75, 0.75, Math.max(3, b - a) - 1.5, H - 1.5);
+  }
+
+  private fmtTime(t: number, step: number) {
+    if (this.rec.clock === "wall") {
+      const d = new Date(this.rec.start_ns / 1e6 + t * 1000);
+      const hms = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: step < 60 ? "2-digit" : undefined, hour12: false });
+      return step < 1 ? `${hms}.${String(d.getMilliseconds()).padStart(3, "0").slice(0, step < 0.1 ? 2 : 1)}` : hms;
+    }
+    return fmtClock(t, step);
+  }
+
+  private renderStatus(level: number, sharp: boolean) {
+    const span = (this.v1 - this.v0) / this.rate;
+    const sel = this.sel ? this.events.get(this.sel) : null;
+    const selTxt = sel ? ` · selected ${sel.source}: ${sel.label} ${fmtDur((sel.end_ns - sel.start_ns) / 1e9)}` : "";
+    const save = this.saving ? "saving…" : "saved";
+    const st = this.showStats
+      ? ` · level ${level}${sharp ? "" : " (loading)"} · first frame ${this.stats.firstFrame.toFixed(0)} ms · sharp ${this.stats.sharp.toFixed(0)} ms · frame ${avg(this.stats.frames).toFixed(1)} ms`
+      : "";
+    this.status.textContent = `view ${fmtDur(span)} · label ${this.curLabel || "none"}${this.drawMode ? " · DRAW" : ""}${this.autoscale ? " · autoscale" : ""}${selTxt} · ${save}${st}`;
+  }
+
+  // ------------------------------------------------------------ pointer
+
+  private hitEvent(x: number, y: number, tol = 6): { ev: Ev; part: "body" | "start" | "end" } | null {
+    const lane = this.laneAt(y);
+    const inPlot = y < this.plotH();
+    let best: { ev: Ev; part: "body" | "start" | "end"; d: number } | null = null;
+    for (const e of this.events.values()) {
+      if (e.deleted) continue;
+      if (inPlot ? e.source !== this.user : lane !== e.source) continue;
+      const a = this.xOf(this.sOfNs(e.start_ns)), b = this.xOf(this.sOfNs(e.end_ns));
+      if (x < a - tol || x > b + tol) continue;
+      const mine = e.source === this.user;
+      let part: "body" | "start" | "end" = "body", d = 0;
+      if (mine && Math.abs(x - a) <= tol && Math.abs(x - a) <= Math.abs(x - b)) { part = "start"; d = Math.abs(x - a); }
+      else if (mine && Math.abs(x - b) <= tol) { part = "end"; d = Math.abs(x - b); }
+      else if (x < a || x > b) continue;
+      else d = tol + 1;
+      if (!best || d < best.d) best = { ev: e, part, d };
+    }
+    return best;
+  }
+
+  private down(e: PointerEvent) {
+    this.main.setPointerCapture(e.pointerId);
+    this.pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+    if (this.pointers.size === 2) {
+      const [p, q] = [...this.pointers.values()];
+      this.mode = { kind: "pinch" };
+      this.pinch0 = { d: Math.abs(p.x - q.x) || 1, mid: (p.x + q.x) / 2, v0: this.v0, v1: this.v1 };
+      return;
+    }
+    const x = e.offsetX, y = e.offsetY;
+    const tol = e.pointerType === "touch" ? 14 : 6;
+    const hit = this.hitEvent(x, y, tol);
+    const lane = this.laneAt(y);
+    if (hit && hit.ev.source === this.user) {
+      this.sel = hit.ev.id;
+      if (hit.part === "body") this.mode = { kind: "move", id: hit.ev.id, x0: x, s0: this.sOfNs(hit.ev.start_ns), s1: this.sOfNs(hit.ev.end_ns), moved: false };
+      else this.mode = { kind: "resize", id: hit.ev.id, edge: hit.part };
+      this.stash = { label: hit.ev.label, start_ns: hit.ev.start_ns, end_ns: hit.ev.end_ns };
+    } else if (!hit && (e.shiftKey || this.drawMode || lane === this.user)) {
+      const s = this.sOf(x);
+      this.mode = { kind: "create", x0: x, s0: s, s1: s };
+    } else {
+      this.mode = { kind: "pan", x0: x, v0: this.v0, moved: false, tapEv: hit?.ev ?? null };
+    }
+    this.invalidate();
+  }
+  private stash: Fields | null = null;
+
+  private move(e: PointerEvent) {
+    if (!this.pointers.has(e.pointerId)) {
+      this.main.style.cursor = this.cursorFor(e.offsetX, e.offsetY, e.shiftKey);
+      return;
+    }
+    this.pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+    const m = this.mode, x = e.offsetX;
+    const sppx = (this.v1 - this.v0) / this.W;
+    if (m.kind === "pinch" && this.pinch0 && this.pointers.size === 2) {
+      const [p, q] = [...this.pointers.values()];
+      const d = Math.abs(p.x - q.x) || 1, mid = (p.x + q.x) / 2;
+      const span0 = this.pinch0.v1 - this.pinch0.v0, span = span0 * (this.pinch0.d / d);
+      const anchor = this.pinch0.v0 + (this.pinch0.mid / this.W) * span0;
+      const a = anchor - (mid / this.W) * span;
+      this.setView(a, a + span);
+    } else if (m.kind === "pan") {
+      if (Math.abs(x - m.x0) > 3) m.moved = true;
+      const span = this.v1 - this.v0, a = m.v0 - (x - m.x0) * sppx;
+      this.setView(a, a + span);
+    } else if (m.kind === "create") {
+      m.s1 = this.sOf(x); this.invalidate();
+    } else if (m.kind === "move") {
+      const ev = this.events.get(m.id)!;
+      if (Math.abs(x - m.x0) > 3) m.moved = true;
+      if (!m.moved) return;
+      const w = m.s1 - m.s0;
+      let a = Math.round(m.s0 + (x - m.x0) * sppx);
+      a = Math.max(0, Math.min(a, this.rec.n_samples - Math.round(w)));
+      ev.start_ns = this.nsOfS(a); ev.end_ns = this.nsOfS(a + Math.round(w));
+      this.invalidate();
+    } else if (m.kind === "resize") {
+      const ev = this.events.get(m.id)!;
+      const s = Math.max(0, Math.min(this.rec.n_samples, Math.round(this.sOf(x))));
+      if (m.edge === "start") ev.start_ns = Math.min(this.nsOfS(s), ev.end_ns - this.nsOfS(1));
+      else ev.end_ns = Math.max(this.nsOfS(s), ev.start_ns + this.nsOfS(1));
+      this.invalidate();
+    }
+  }
+
+  private cursorFor(x: number, y: number, shift: boolean) {
+    const hit = this.hitEvent(x, y);
+    if (hit && hit.ev.source === this.user) return hit.part === "body" ? "move" : "ew-resize";
+    if (hit) return "pointer";
+    if (shift || this.drawMode || this.laneAt(y) === this.user) return "crosshair";
+    return "grab";
+  }
+
+  private up(e: PointerEvent, cancel = false) {
+    this.pointers.delete(e.pointerId);
+    const m = this.mode;
+    if (m.kind === "pinch") { if (this.pointers.size === 0) this.mode = { kind: "idle" }; return; }
+    this.mode = { kind: "idle" };
+    if (cancel) { this.invalidate(); return; }
+    if (m.kind === "pan" && !m.moved) {
+      this.sel = m.tapEv ? m.tapEv.id : null;
+    } else if (m.kind === "create") {
+      const a = Math.round(Math.max(0, Math.min(m.s0, m.s1))), b = Math.round(Math.min(this.rec.n_samples, Math.max(m.s0, m.s1)));
+      if (this.xOf(b) - this.xOf(a) >= 4 && b > a) this.createEvent(a, b);
+    } else if ((m.kind === "move" && m.moved) || m.kind === "resize") {
+      const ev = this.events.get(m.id)!;
+      const before = this.stash!;
+      const after = { label: ev.label, start_ns: ev.start_ns, end_ns: ev.end_ns };
+      if (before.start_ns !== after.start_ns || before.end_ns !== after.end_ns) this.commitUpdate(ev.id, before, after, true);
+    }
+    this.invalidate();
+  }
+
+  private wheel(e: WheelEvent) {
+    e.preventDefault();
+    const s = this.sOf(e.offsetX);
+    if (e.ctrlKey) this.zoomAt(s, Math.exp(e.deltaY * 0.01));
+    else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
+      const d = (e.shiftKey ? e.deltaY : e.deltaX) * ((this.v1 - this.v0) / this.W);
+      this.setView(this.v0 + d, this.v1 + d);
+    } else this.zoomAt(s, Math.exp(e.deltaY * 0.0025));
+  }
+
+  // ------------------------------------------------------------ edits
+
+  private async guard<T>(p: Promise<T>): Promise<T | null> {
+    this.saving++; this.invalidate();
+    try { return await p; }
+    catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        this.flash("Changed in another tab. Reloaded this recording's events.");
+        await this.reloadEvents();
+      } else {
+        this.flash(`Not saved: ${(err as Error).message}`);
+        await this.reloadEvents();
+      }
+      return null;
+    } finally { this.saving--; this.invalidate(); }
+  }
+
+  private async reloadEvents() {
+    const rec = await api.recording(this.rec.id);
+    this.events.clear();
+    rec.events.forEach((e) => this.events.set(e.id, e));
+    this.invalidate();
+  }
+
+  private put(e: Ev | null) { if (e) this.events.set(e.id, e); return e; }
+
+  private async createEvent(a: number, b: number) {
+    if (!this.curLabel) { this.flash("Add a label first (+ label)."); return; }
+    const e = this.put(await this.guard(api.create(this.rec.id, { label: this.curLabel, start_ns: this.nsOfS(a), end_ns: this.nsOfS(b) })));
+    if (e) { this.sel = e.id; this.pushOp({ t: "create", id: e.id }); }
+  }
+
+  private async commitUpdate(id: string, before: Fields, after: Fields, record: boolean) {
+    const ev = this.events.get(id);
+    if (!ev) return;
+    const got = this.put(await this.guard(api.update(id, ev.version, after)));
+    if (got && record) this.pushOp({ t: "update", id, before, after });
+  }
+
+  private async deleteSel() {
+    const ev = this.sel ? this.events.get(this.sel) : null;
+    if (!ev || ev.source !== this.user) return;
+    if (this.put(await this.guard(api.remove(ev.id, ev.version)))) { this.pushOp({ t: "delete", id: ev.id }); this.sel = null; }
+  }
+
+  private async copy(ids: string[]) {
+    if (!ids.length) return;
+    const got = await this.guard(api.copy(this.rec.id, ids));
+    if (got) { got.forEach((e) => this.put(e)); this.pushOp({ t: "copy", ids: got.map((e) => e.id) }); this.flash(`Copied ${got.length} into your layer.`); }
+  }
+
+  private pushOp(op: Op) { this.undoStack.push(op); this.redoStack = []; }
+
+  private async undo() {
+    const op = this.undoStack.pop(); if (!op) return;
+    const v = (id: string) => this.events.get(id)!.version;
+    let ok = true;
+    if (op.t === "create") ok = !!this.put(await this.guard(api.remove(op.id, v(op.id))));
+    else if (op.t === "delete") ok = !!this.put(await this.guard(api.restore(op.id, v(op.id))));
+    else if (op.t === "update") ok = !!this.put(await this.guard(api.update(op.id, v(op.id), op.before)));
+    else for (const id of op.ids) ok = !!this.put(await this.guard(api.remove(id, v(id)))) && ok;
+    if (ok) this.redoStack.push(op);
+    this.invalidate();
+  }
+
+  private async redo() {
+    const op = this.redoStack.pop(); if (!op) return;
+    const v = (id: string) => this.events.get(id)!.version;
+    let ok = true;
+    if (op.t === "create") ok = !!this.put(await this.guard(api.restore(op.id, v(op.id))));
+    else if (op.t === "delete") ok = !!this.put(await this.guard(api.remove(op.id, v(op.id))));
+    else if (op.t === "update") ok = !!this.put(await this.guard(api.update(op.id, v(op.id), op.after)));
+    else for (const id of op.ids) ok = !!this.put(await this.guard(api.restore(id, v(id)))) && ok;
+    if (ok) this.undoStack.push(op);
+    this.invalidate();
+  }
+
+  private pickLabel(i: number) {
+    const l = this.labels[i]; if (!l) return;
+    this.curLabel = l.name;
+    const ev = this.sel ? this.events.get(this.sel) : null;
+    if (ev && ev.source === this.user && ev.label !== l.name) {
+      const before = { label: ev.label, start_ns: ev.start_ns, end_ns: ev.end_ns };
+      this.commitUpdate(ev.id, before, { ...before, label: l.name }, true);
+    }
+    this.renderChips(); this.invalidate();
+  }
+
+  private visibleOf(source: string) {
+    const a = this.nsOfS(this.v0), b = this.nsOfS(this.v1);
+    return [...this.events.values()].filter((e) => !e.deleted && e.source === source && e.end_ns > a && e.start_ns < b);
+  }
+
+  private step(dir: 1 | -1) {
+    const all = [...this.events.values()].filter((e) => !e.deleted).sort((p, q) => p.start_ns - q.start_ns || p.source.localeCompare(q.source));
+    if (!all.length) return;
+    const cur = this.sel ? all.findIndex((e) => e.id === this.sel) : -1;
+    let i: number;
+    if (cur >= 0) i = cur + dir;
+    else {
+      const mid = this.nsOfS((this.v0 + this.v1) / 2);
+      i = dir > 0 ? all.findIndex((e) => e.start_ns > mid) : findLastIndex(all, (e) => e.start_ns < mid);
+    }
+    const e = all[i]; if (!e) return;
+    this.sel = e.id; this.zoomTo(e);
+  }
+
+  private act(a: string) {
+    const ev = this.sel ? this.events.get(this.sel) : null;
+    switch (a) {
+      case "back": this.hooks.back(); break;
+      case "prev": case "next": {
+        const id = this.hooks.neighbor(a === "next" ? 1 : -1);
+        if (id) location.hash = `#/r/${id}`; else this.flash(a === "next" ? "Last recording." : "First recording.");
+        break;
+      }
+      case "help": this.help.hidden = !this.help.hidden; break;
+      case "draw": this.drawMode = !this.drawMode; this.root.querySelector('[data-act="draw"]')!.classList.toggle("on", this.drawMode); break;
+      case "copy": if (ev && ev.source !== this.user) this.copy([ev.id]); break;
+      case "copyvis": this.copy(this.visibleOf(ev && ev.source !== this.user ? ev.source : this.sources().find((s) => s !== this.user) ?? "").map((e) => e.id)); break;
+      case "del": this.deleteSel(); break;
+      case "undo": this.undo(); break;
+      case "redo": this.redo(); break;
+      case "fit": this.setView(0, this.rec.n_samples); break;
+    }
+    this.invalidate();
+  }
+
+  private onKey(e: KeyboardEvent) {
+    if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+    const span = this.v1 - this.v0, mid = (this.v0 + this.v1) / 2, mod = e.metaKey || e.ctrlKey;
+    const k = e.key;
+    if (mod && k.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
+    if (mod) return;
+    let handled = true;
+    if (k === "ArrowLeft") this.setView(this.v0 - span * (e.shiftKey ? 1 : 0.2), this.v1 - span * (e.shiftKey ? 1 : 0.2));
+    else if (k === "ArrowRight") this.setView(this.v0 + span * (e.shiftKey ? 1 : 0.2), this.v1 + span * (e.shiftKey ? 1 : 0.2));
+    else if (k === "[") this.setView(this.v0 - span, this.v1 - span);
+    else if (k === "]") this.setView(this.v0 + span, this.v1 + span);
+    else if (k === "=" || k === "+" || k === "ArrowUp") this.zoomAt(mid, 0.5);
+    else if (k === "-" || k === "_" || k === "ArrowDown") this.zoomAt(mid, 2);
+    else if (k === "0" || k === "f") this.setView(0, this.rec.n_samples);
+    else if (k >= "1" && k <= "9") this.pickLabel(Number(k) - 1);
+    else if (k === "n") this.createEvent(Math.round(mid - span / 8), Math.round(mid + span / 8));
+    else if (k === "Delete" || k === "Backspace" || k === "x") this.deleteSel();
+    else if (k === "c") this.act("copy");
+    else if (k === "C") this.act("copyvis");
+    else if (k === "Tab") this.step(e.shiftKey ? -1 : 1);
+    else if (k === "z" || k === "Enter") { const ev = this.sel && this.events.get(this.sel); if (ev) this.zoomTo(ev); }
+    else if (k === "u") this.undo();
+    else if (k === "U") this.redo();
+    else if (k === "j") this.act("next");
+    else if (k === "k") this.act("prev");
+    else if (k === "a") this.autoscale = !this.autoscale;
+    else if (k === "d") this.act("draw");
+    else if (k === "s") this.showStats = !this.showStats;
+    else if (k === "?") this.act("help");
+    else if (k === "Escape") { if (!this.help.hidden) this.help.hidden = true; else if (this.sel) this.sel = null; else this.hooks.back(); }
+    else handled = false;
+    if (handled) { e.preventDefault(); this.invalidate(); }
+  }
+
+  private flash(msg: string) {
+    this.toast.textContent = msg; this.toast.hidden = false;
+    clearTimeout((this as any)._tt);
+    (this as any)._tt = setTimeout(() => (this.toast.hidden = true), 3500);
+  }
+}
+
+const HELP = `<h3>Keys</h3><dl>
+<dt>drag, scroll</dt><dd>pan; scroll or pinch zooms at the cursor</dd>
+<dt>Shift drag, or drag in your lane</dt><dd>draw an event with the current label</dd>
+<dt>drag an event or its edge</dt><dd>move it or resize it (yours only)</dd>
+<dt>← → &nbsp; Shift ← →</dt><dd>pan a fifth, a full view</dd>
+<dt>[ ]</dt><dd>page back, forward</dd>
+<dt>+ − &nbsp; 0</dt><dd>zoom in, out, whole recording</dd>
+<dt>Tab &nbsp; Shift Tab</dt><dd>next, previous event (any layer), zoomed to fit</dd>
+<dt>1 to 9</dt><dd>pick label; relabels the selected event</dd>
+<dt>n</dt><dd>new event in the middle quarter of the view</dd>
+<dt>x &nbsp; Delete</dt><dd>delete selected</dd>
+<dt>c &nbsp; C</dt><dd>copy selected into your layer; copy every visible event of that layer</dd>
+<dt>u &nbsp; U</dt><dd>undo, redo (also ⌘Z, ⇧⌘Z)</dd>
+<dt>j &nbsp; k</dt><dd>next, previous recording</dd>
+<dt>a &nbsp; d &nbsp; s</dt><dd>autoscale y; draw mode for touch; speed readout</dd>
+<dt>Esc</dt><dd>deselect, then back to the list</dd></dl>`;
+
+function niceStep(raw: number) {
+  const steps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
+  return steps.find((s) => s >= raw) ?? 86400;
+}
+function fmtClock(t: number, step: number) {
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  const ss = step < 1 ? s.toFixed(step < 0.1 ? 2 : 1).padStart(step < 0.1 ? 5 : 4, "0") : String(Math.floor(s)).padStart(2, "0");
+  return `${h}:${String(m).padStart(2, "0")}:${ss}`;
+}
+export function fmtDur(sec: number) {
+  if (sec < 1) return `${(sec * 1000).toFixed(0)} ms`;
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)} s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} min ${Math.round(sec % 60)} s`;
+  return `${Math.floor(sec / 3600)} h ${Math.round((sec % 3600) / 60)} min`;
+}
+function avg(xs: number[]) { return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0; }
+function findLastIndex<T>(xs: T[], f: (x: T) => boolean) { for (let i = xs.length - 1; i >= 0; i--) if (f(xs[i])) return i; return -1; }
+export function esc(s: string) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!)); }
