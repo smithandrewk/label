@@ -2,17 +2,8 @@
   --paper: #fbfcfd; --panel: #ffffff; --ink: #15202b; --soft: #4a5866; --faint: #7a8794;
   --rule: #dde3e8; --grid: rgba(20, 32, 43, 0.06); --accent: #0b6466; --sel: #15202b;
   --c0: #c2410c; --c1: #2457c5; --c2: #15803d; --c3: #a21caf; --c4: #b45309; --c5: #0e7490;
-  --warn: #9a5b00; --warn-bg: #fff3dc;
+  --hole: #b8c2cb; --avg: rgba(180, 130, 20, 0.12); --warn: #9a5b00; --warn-bg: #fff3dc;
   color-scheme: light;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --paper: #0f151b; --panel: #151d25; --ink: #e5ebf0; --soft: #a9b5c1; --faint: #7d8a96;
-    --rule: #26323d; --grid: rgba(229, 235, 240, 0.06); --accent: #5cc2be; --sel: #ffffff;
-    --c0: #f08a5d; --c1: #7fa6f5; --c2: #5fc77f; --c3: #e07ff0; --c4: #f0b54d; --c5: #5cc9e0;
-    --warn: #f0b54d; --warn-bg: #2e2412;
-    color-scheme: dark;
-  }
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -25,6 +16,7 @@ button, .btn {
 }
 button:hover, .btn:hover { border-color: var(--faint); }
 button:focus-visible, .btn:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:disabled { opacity: 0.4; cursor: default; }
 button.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 .spacer { flex: 1; }
 .muted { color: var(--faint); }
@@ -52,7 +44,7 @@ tbody tr:hover { background: var(--panel); }
 .empty { padding: 24px 12px; color: var(--soft); }
 
 /* labeler */
-.lab { height: 100%; display: grid; grid-template-rows: auto 48px 1fr auto auto; position: relative; }
+.lab { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 48px 1fr auto auto; position: relative; }
 .lab canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
 .overview { border-bottom: 1px solid var(--rule); cursor: pointer; }
 .main { cursor: grab; min-height: 0; }
@@ -73,4 +65,10 @@ tbody tr:hover { background: var(--panel); }
 .help dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: 13px; }
 .help dt { font: 12px ui-monospace, monospace; color: var(--soft); }
 .help dd { margin: 0; }
-@media (max-width: 640px) { .t-meta { display: none; } .tools button { padding: 5px 8px; } }
+@media (max-width: 640px) {
+  .title { white-space: normal; line-height: 1.25; }
+  .t-meta { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tools button { padding: 8px 11px; }
+  .tools button:disabled { display: none; }
+  .chip-input { font-size: 16px; } /* below 16 iOS zooms the page in */
+}

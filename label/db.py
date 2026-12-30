@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE recordings (
@@ -25,6 +25,10 @@ CREATE TABLE recordings (
   duplicate_of   TEXT REFERENCES recordings(id),
   origin         TEXT,                   -- free text: where the converter read it from
   created_at     TEXT NOT NULL,
+  feed           TEXT,                   -- NULL: ingested once. 'open': still growing at its end. 'closed': done growing
+  rev            INTEGER NOT NULL DEFAULT 0,  -- raised when holes are filled, the only change to samples already there
+  tz             TEXT,                   -- IANA zone its clock is shown in, NULL for the viewer's own
+  approx         TEXT,                   -- name of the last channel when it only says 1 = this sample is an average
   UNIQUE (dataset, subject, name)
 );
 CREATE INDEX recordings_fp ON recordings(fingerprint);
@@ -34,6 +38,7 @@ CREATE TABLE labels (
   name    TEXT NOT NULL,
   color   TEXT NOT NULL,
   ord     INTEGER NOT NULL,
+  layer_only INTEGER NOT NULL DEFAULT 0, -- 1: only a feed's layers use it, so it is not offered for labeling
   PRIMARY KEY (dataset, name)
 );
 
@@ -69,6 +74,15 @@ CREATE INDEX edits_rec ON edits(recording_id, seq);
 """
 
 
+MIGRATIONS = {
+    1: """ALTER TABLE recordings ADD COLUMN feed TEXT;
+          ALTER TABLE recordings ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE recordings ADD COLUMN tz TEXT;
+          ALTER TABLE recordings ADD COLUMN approx TEXT;
+          ALTER TABLE labels ADD COLUMN layer_only INTEGER NOT NULL DEFAULT 0;""",
+}
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -83,15 +97,30 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _script(conn, sql: str) -> None:
+    """executescript() would commit the transaction we are in."""
+    statement = ""
+    for line in sql.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+
+
 def init(path: Path) -> None:
     conn = connect(path)
     try:
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            conn.executescript(
-                f"BEGIN; {SCHEMA} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;")
-        elif version != SCHEMA_VERSION:
-            raise RuntimeError(f"database schema {version}, this code expects {SCHEMA_VERSION}")
+        with tx(conn):          # the version is read under the write lock: another process may be at the same thing
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                _script(conn, SCHEMA)
+                version = SCHEMA_VERSION
+            while version in MIGRATIONS:
+                _script(conn, MIGRATIONS[version])
+                version += 1
+            if version != SCHEMA_VERSION:
+                raise RuntimeError(f"database schema {version}, this code expects {SCHEMA_VERSION}")
+            conn.execute(f"PRAGMA user_version={version}")
     finally:
         conn.close()
 

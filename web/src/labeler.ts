@@ -21,6 +21,7 @@ type Fields = { label: string; start_ns: number; end_ns: number };
 const AXIS_H = 22;
 const LANE_H = 24;
 const MIN_SPAN = 16; // samples
+const LOOK_S = 20; // how often to ask a growing recording for more
 
 export interface LabelerHooks { neighbor: (dir: 1 | -1) => string | null; back: () => void }
 
@@ -36,7 +37,7 @@ export class Labeler {
   private v1 = 1;
   private yLo = -1;
   private yHi = 1;
-  private autoscale = false;
+  private autoscale = recall("tall") !== "0";
   private stacked = false;
   private chLo: number[] = [];
   private chHi: number[] = [];
@@ -49,6 +50,13 @@ export class Labeler {
   private undoStack: Op[] = [];
   private redoStack: Op[] = [];
   private saving = 0;
+  private looking = false;
+  private saves = 0; // counts every save, so an answer that was on its way meanwhile is not taken for news
+  private vis = 1; // channels that are drawn; the last one may only say which samples are averages
+  private look = 0;
+  private dayStart = 0; // seconds between midnight and the start of the recording, so ticks fall on round times
+  private clocks = new Map<string, Intl.DateTimeFormat>();
+  private hatch: CanvasPattern | null = null;
   private dirty = true;
   private raf = 0;
   private colors: Record<string, string> = {};
@@ -65,12 +73,11 @@ export class Labeler {
   private help!: HTMLElement;
   private ro!: ResizeObserver;
   private onKeyBound = (e: KeyboardEvent) => this.onKey(e);
-  private themeMq = matchMedia("(prefers-color-scheme: dark)");
-  private onTheme = () => { this.readColors(); this.invalidate(); };
+  private onShow = () => { if (!document.hidden) this.more(); };
 
   constructor(root: HTMLElement, private hooks: LabelerHooks) { this.root = root; }
 
-  async open(id: string) {
+  async open(id: string, at = new URLSearchParams()) {
     this.stats.opened = performance.now();
     this.root.innerHTML = `<div class="lab">
       <header class="bar">
@@ -86,13 +93,14 @@ export class Labeler {
       <div class="tools">
         <div class="chips"></div>
         <div class="spacer"></div>
-        <button data-act="draw" title="Touch: drag draws an event">Draw</button>
+        <button data-act="draw" title="Drag on the signal to mark an event (d)">Draw</button>
+        <button data-act="tall" title="Fit the height to what is on screen (a)">Fit height</button>
         <button data-act="copy" title="Copy selected into your layer (c)">Copy</button>
         <button data-act="copyvis" title="Copy every visible event of that layer into yours (C)">Copy visible</button>
         <button data-act="del" title="Delete (Del)">Delete</button>
         <button data-act="undo" title="Undo (u)">Undo</button>
         <button data-act="redo" title="Redo (U)">Redo</button>
-        <button data-act="fit" title="Whole recording (0)">Fit</button>
+        <button data-act="fit" title="Whole recording (0)">Show all</button>
       </div>
       <footer class="status"></footer>
       <div class="toast" hidden></div>
@@ -116,18 +124,32 @@ export class Labeler {
     this.rate = rec.sample_rate_hz;
     this.nsPerSample = 1e9 / this.rate;
     this.labels = rec.labels;
-    this.curLabel = this.labels[0]?.name ?? "";
+    this.curLabel = this.mine()[0]?.name ?? "";
+    this.vis = rec.channels.length - (rec.approx ? 1 : 0);
+    if (rec.clock === "wall") {
+      const p = Object.fromEntries(this.clock({ hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" })
+        .formatToParts(rec.start_ns / 1e6).map((x) => [x.type, Number(x.value)]));
+      this.dayStart = p.hour * 3600 + p.minute * 60 + p.second + (rec.start_ns / 1e9) % 1;
+    }
     rec.events.forEach((e) => this.events.set(e.id, e));
-    this.tiles = new Tiles(rec.id, rec.n_samples, rec.channels.length, rec.levels, rec.tile, () => this.invalidate());
+    this.tiles = new Tiles(rec.id, rec.n_samples, rec.channels.length, rec.levels, rec.tile, rec.rev, () => this.invalidate());
     this.tiles.want(rec.levels - 1, 0);
     this.v0 = 0;
     this.v1 = rec.n_samples;
-    this.stacked = rec.channels.length > 3;
+    this.stacked = this.vis > 3;
     q<HTMLElement>(".t-sub").textContent = `${rec.subject}`;
     q<HTMLElement>(".t-name").textContent = rec.name;
-    q<HTMLElement>(".t-meta").textContent =
-      `${fmtDur(rec.n_samples / this.rate)} · ${this.rate} Hz · ${rec.channels.join(" ")}` +
-      (rec.clock === "synthetic" ? " · no clock" : "") + (rec.duplicate_of ? " · DUPLICATE" : "");
+    this.renderMeta();
+    const t = Number(at.get("at")), span = Number(at.get("for")) || 600;
+    if (at.get("at") && rec.clock === "wall") {
+      const mid = (t - rec.start_ns / 1e9) * this.rate, half = (span * this.rate) / 2;
+      this.setView(mid - half, mid + half);
+      if (mid > rec.n_samples) this.flash(rec.feed === "open" ? "That moment has not come in yet. This is the newest there is." : "That is after the end of this recording.");
+    }
+    if (rec.feed === "open") {
+      this.look = window.setInterval(() => { if (!document.hidden) this.more(); }, LOOK_S * 1000);
+      document.addEventListener("visibilitychange", this.onShow);
+    }
     this.renderChips();
     this.readColors();
     this.bind();
@@ -138,15 +160,76 @@ export class Labeler {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     window.removeEventListener("keydown", this.onKeyBound);
-    this.themeMq.removeEventListener("change", this.onTheme);
+    clearInterval(this.look);
+    clearTimeout(this.keepT);
+    document.removeEventListener("visibilitychange", this.onShow);
     this.ro?.disconnect();
   }
+
+  // ------------------------------------------------------------ growing
+
+  /** What came in since: samples at the end, holes filled, the feed's layers, labels made on another screen. */
+  private async more() {
+    if (this.looking || this.saving) return; // an answer from the middle of a save may be older than the save
+    const saves = this.saves;
+    let r: Recording;
+    this.looking = true;
+    try { r = await api.recording(this.rec.id); } catch { return; } // next time
+    finally { this.looking = false; }
+    if (this.disposed || this.saving || saves !== this.saves || this.mode.kind !== "idle") return;
+    const was = this.rec, whole = this.v0 <= 0 && this.v1 >= was.n_samples;
+    if (r.n_samples !== was.n_samples || r.rev !== was.rev || r.levels !== was.levels) {
+      this.tiles.grow(r.n_samples, r.levels, r.rev);
+      this.rec = r;
+      this.tiles.get(r.levels - 1, 0);
+      if (whole) this.setView(0, r.n_samples); // otherwise what is on screen stays where it is
+    }
+    this.rec = r;
+    const gone = [...this.events.values()].filter((e) => e.deleted); // undo still needs these
+    this.events = new Map([...gone, ...r.events].map((e) => [e.id, e]));
+    if (this.sel && !this.events.has(this.sel)) this.sel = null;
+    if (JSON.stringify(r.labels) !== JSON.stringify(this.labels) && !this.chips.querySelector("input")) {
+      this.labels = r.labels;
+      this.curLabel ||= this.mine()[0]?.name ?? "";
+      this.renderChips();
+    }
+    if (r.feed !== "open") clearInterval(this.look);
+    this.renderMeta();
+    this.invalidate();
+  }
+
+  private renderMeta() {
+    const r = this.rec;
+    this.root.querySelector(".t-meta")!.textContent = [
+      r.feed === "open" ? `growing, up to ${this.clock({ hour: "numeric", minute: "2-digit" }).format(r.start_ns / 1e6 + r.n_samples / this.rate * 1000)}` : fmtDur(r.n_samples / this.rate),
+      `${this.rate} Hz`, r.channels.slice(0, this.vis).join(" "),
+      r.clock === "synthetic" ? "no clock" : "", r.duplicate_of ? "DUPLICATE" : ""].filter(Boolean).join(" · ");
+  }
+
+  /** The address remembers where you are, so a reload, or the phone dropping the page, brings you back. */
+  private keepT = 0;
+  private keepPlace() {
+    clearTimeout(this.keepT);
+    if (this.rec.clock !== "wall") return;
+    this.keepT = window.setTimeout(() => {
+      const whole = this.v0 <= 0 && this.v1 >= this.rec.n_samples;
+      const mid = this.rec.start_ns / 1e9 + (this.v0 + this.v1) / 2 / this.rate, path = location.hash.split("?")[0];
+      history.replaceState(null, "", whole ? path : `${path}?at=${mid.toFixed(2)}&for=${((this.v1 - this.v0) / this.rate).toFixed(2)}`);
+    }, 400);
+  }
+
+  private clock(o: Intl.DateTimeFormatOptions) {
+    const k = JSON.stringify(o);
+    if (!this.clocks.has(k)) this.clocks.set(k, new Intl.DateTimeFormat(undefined, { ...o, timeZone: this.rec.tz ?? undefined }));
+    return this.clocks.get(k)!;
+  }
+
+  private mine() { return this.labels.filter((l) => !l.layer_only); }
 
   // ------------------------------------------------------------ setup
 
   private bind() {
     window.addEventListener("keydown", this.onKeyBound);
-    this.themeMq.addEventListener("change", this.onTheme);
     this.ro = new ResizeObserver(() => this.invalidate());
     this.ro.observe(this.main);
     this.ro.observe(this.overview);
@@ -173,13 +256,13 @@ export class Labeler {
 
   private readColors() {
     const cs = getComputedStyle(document.documentElement);
-    for (const k of ["c0", "c1", "c2", "c3", "c4", "c5", "ink", "faint", "rule", "grid", "paper", "sel", "accent"])
+    for (const k of ["c0", "c1", "c2", "c3", "c4", "c5", "ink", "faint", "rule", "grid", "paper", "sel", "accent", "hole", "avg"])
       this.colors[k] = cs.getPropertyValue(`--${k}`).trim() || "#888";
   }
 
   private renderChips() {
     this.chips.innerHTML = "";
-    this.labels.forEach((l, i) => {
+    this.mine().forEach((l, i) => {
       const b = document.createElement("button");
       b.className = "chip" + (l.name === this.curLabel ? " on" : "");
       b.style.setProperty("--chip", l.color);
@@ -200,20 +283,23 @@ export class Labeler {
     input.placeholder = "new label";
     btn.replaceWith(input);
     input.focus();
+    let over = false;
     const done = async (save: boolean) => {
+      if (over) return;
+      over = true;
       const name = input.value.trim();
       if (save && name) {
-        this.labels = await api.addLabel(this.rec.dataset, name);
-        this.curLabel = name;
+        try { this.labels = await api.addLabel(this.rec.dataset, name); this.curLabel = name; }
+        catch (err) { this.flash(`Not saved: ${(err as Error).message}`); }
       }
-      this.renderChips();
+      this.renderChips(); this.invalidate();
     };
     input.addEventListener("keydown", (e) => {
       e.stopPropagation();
       if (e.key === "Enter") done(true);
       if (e.key === "Escape") done(false);
     });
-    input.addEventListener("blur", () => done(false));
+    input.addEventListener("blur", () => done(true)); // on a phone, tapping elsewhere is how you finish typing
   }
 
   // ------------------------------------------------------------ geometry
@@ -243,6 +329,7 @@ export class Labeler {
     lo = Math.max(0, Math.min(lo, this.rec.n_samples - span));
     this.v0 = lo;
     this.v1 = lo + span;
+    this.keepPlace();
     this.invalidate();
   }
   private zoomAt(s: number, factor: number) {
@@ -275,6 +362,7 @@ export class Labeler {
     const lo = new Float32Array(px * c).fill(NaN), hi = new Float32Array(px * c).fill(NaN);
     const spp = (v1 - v0) / px;
     const want = fixed ?? Math.max(0, Math.min(this.rec.levels - 1, Math.floor(Math.log(Math.max(spp, 1)) / Math.log(FANOUT))));
+    const state = new Uint8Array(px); // 0 loading, 1 samples, 2 a hole, 3 some averages, 4 only averages
     let sharp = true;
     const T = this.rec.tile;
     const needed = new Set<string>();
@@ -306,29 +394,34 @@ export class Labeler {
           if (ti !== tileIdx) { tileIdx = ti; arr = this.tiles.peek(k, ti); if (k === want && fixed === undefined) this.tiles.want(k, ti); }
           if (!arr) { ok = false; break; }
           const o = b - ti * T;
+          if (o * c >= arr.length / (k === 0 ? 1 : 2)) { ok = false; break; } // it grew, and the new tile is on its way
           for (let ch = 0; ch < c; ch++) {
             const a = k === 0 ? arr[o * c + ch] : arr[(o * c + ch) * 2];
             const z = k === 0 ? a : arr[(o * c + ch) * 2 + 1];
             const i = x * c + ch;
+            if (a !== a) continue; // a hole
             if (!(lo[i] <= a)) lo[i] = a;
             if (!(hi[i] >= z)) hi[i] = z;
           }
         }
-        if (ok) done = true;
+        if (ok) {
+          done = true;
+          state[x] = lo[x * c] !== lo[x * c] ? 2 : this.vis === c || !hi[x * c + c - 1] ? 1 : lo[x * c + c - 1] ? 4 : 3;
+        }
         else {
           for (let ch = 0; ch < c; ch++) { lo[x * c + ch] = NaN; hi[x * c + ch] = NaN; }
           sharp = false;
         }
       }
     }
-    return { lo, hi, sharp, level: want };
+    return { lo, hi, state, sharp, level: want };
   }
 
   private draw() {
     const t0 = performance.now();
     this.dirty = false;
     if (!this.rec) return;
-    const W = this.W, H = this.H, ph = this.plotH(), c = this.rec.channels.length;
+    const W = this.W, H = this.H, ph = this.plotH(), c = this.rec.channels.length, vis = this.vis;
     const g = this.fit(this.main);
     g.clearRect(0, 0, W, H);
 
@@ -338,13 +431,14 @@ export class Labeler {
 
     // y ranges per channel: whole recording from the top tile, or the visible columns when autoscaling
     const top = this.tiles.peek(this.rec.levels - 1, 0);
-    const clo = Array(c).fill(Infinity), chi = Array(c).fill(-Infinity);
+    const clo = Array(vis).fill(Infinity), chi = Array(vis).fill(-Infinity);
     if (this.autoscale) {
-      for (let i = 0; i < col.lo.length; i++) { const ch = i % c; if (col.lo[i] < clo[ch]) clo[ch] = col.lo[i]; if (col.hi[i] > chi[ch]) chi[ch] = col.hi[i]; }
+      for (let i = 0; i < col.lo.length; i++) { const ch = i % c; if (ch >= vis) continue; if (col.lo[i] < clo[ch]) clo[ch] = col.lo[i]; if (col.hi[i] > chi[ch]) chi[ch] = col.hi[i]; }
     } else if (top) {
       const lvl0 = this.rec.levels === 1;
       for (let i = 0; i < top.length; i++) {
         const v = top[i], ch = lvl0 ? i % c : Math.floor(i / 2) % c;
+        if (ch >= vis) continue;
         if ((lvl0 || i % 2 === 0) && v < clo[ch]) clo[ch] = v;
         if ((lvl0 || i % 2 === 1) && v > chi[ch]) chi[ch] = v;
       }
@@ -354,12 +448,22 @@ export class Labeler {
       this.chHi = chi.map((v, i) => v + ((v - clo[i]) * 0.04 || 1));
       this.yLo = Math.min(...this.chLo); this.yHi = Math.max(...this.chHi);
     }
-    const bandH = this.stacked ? ph / c : ph;
+    const bandH = this.stacked ? ph / vis : ph;
     const yOf = (v: number, ch: number) => {
       const lo = this.stacked ? this.chLo[ch] ?? this.yLo : this.yLo, hi = this.stacked ? this.chHi[ch] ?? this.yHi : this.yHi;
       const base = this.stacked ? (ch + 1) * bandH : ph;
       return base - ((v - lo) / (hi - lo)) * (bandH - 4) - 2;
     };
+
+    // holes are hatched, and stretches of averages get a tint, so neither passes for a still hand
+    this.hatch ??= hatch(g, this.colors.hole);
+    const kx = W / px;
+    for (let x = 0; x < px;) {
+      const s = col.state[x], x0 = x;
+      while (x < px && col.state[x] === s) x++;
+      if (s === 2) { g.fillStyle = this.hatch!; g.fillRect(x0 * kx, 0, Math.max(1, (x - x0) * kx), ph); }
+      if (s === 4) { g.fillStyle = this.colors.avg; g.fillRect(x0 * kx, 0, (x - x0) * kx, ph); }
+    }
 
     // my events as bands behind the signal
     for (const e of this.events.values()) {
@@ -379,32 +483,32 @@ export class Labeler {
     }
 
     // signal
-    const kx = W / px;
     if (spp < 1.5 && this.tilesCover0()) {
       // few enough samples: draw the samples themselves
       const T = this.rec.tile;
-      for (let ch = 0; ch < c; ch++) {
+      for (let ch = 0; ch < vis; ch++) {
         g.strokeStyle = this.colors[`c${ch % 6}`]; g.lineWidth = 1.25; g.beginPath();
         let first = true;
         for (let s = Math.max(0, Math.floor(this.v0) - 1); s <= Math.min(this.rec.n_samples - 1, Math.ceil(this.v1) + 1); s++) {
           const arr = this.tiles.peek(0, Math.floor(s / T));
           if (!arr) { first = true; continue; }
           const v = arr[(s % T) * c + ch], x = this.xOf(s), y = yOf(v, ch);
+          if (v !== v) { first = true; continue; }
           if (first) { g.moveTo(x, y); first = false; } else g.lineTo(x, y);
         }
         g.stroke();
         if (spp < 0.15) { // dots once samples are far apart
           g.fillStyle = this.colors[`c${ch % 6}`];
           for (let s = Math.max(0, Math.floor(this.v0)); s <= Math.min(this.rec.n_samples - 1, Math.ceil(this.v1)); s++) {
-            const arr = this.tiles.peek(0, Math.floor(s / T)); if (!arr) continue;
+            const arr = this.tiles.peek(0, Math.floor(s / T)); if (!arr || (vis < c && arr[(s % T) * c + vis])) continue; // no dot on an average
             g.fillRect(this.xOf(s) - 1.5, yOf(arr[(s % T) * c + ch], ch) - 1.5, 3, 3);
           }
         }
       }
     } else {
-      for (let ch = 0; ch < c; ch++) {
+      for (let ch = 0; ch < vis; ch++) {
         g.fillStyle = this.colors[`c${ch % 6}`];
-        g.globalAlpha = c > 3 ? 0.75 : 0.9;
+        g.globalAlpha = vis > 3 ? 0.75 : 0.9;
         let pLo = NaN, pHi = NaN;
         for (let x = 0; x < px; x++) {
           let a = col.lo[x * c + ch], b = col.hi[x * c + ch];
@@ -422,12 +526,25 @@ export class Labeler {
     // channel names (and band rules when stacked)
     g.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
     g.textBaseline = "top";
-    this.rec.channels.forEach((name, ch) => {
+    this.rec.channels.slice(0, vis).forEach((name, ch) => {
       const y = this.stacked ? ch * bandH : 0;
       if (this.stacked && ch) { g.fillStyle = this.colors.rule; g.fillRect(0, y, W, 1); }
       g.fillStyle = this.colors[`c${ch % 6}`];
       g.fillText(name, this.stacked ? 6 : 6 + ch * 28, y + 4);
     });
+
+    // what the height means, unless the channels each have a scale of their own
+    if (!this.stacked && this.yHi > this.yLo) {
+      const st = heightStep((this.yHi - this.yLo) / Math.max(2, ph / 70)), dp = Math.max(0, Math.ceil(-Math.log10(st) - 1e-9));
+      g.textAlign = "right"; g.textBaseline = "bottom";
+      for (let i = Math.ceil(this.yLo / st); i * st < this.yHi; i++) {
+        const y = yOf(i * st, 0);
+        if (y < 30) continue;
+        g.fillStyle = this.colors.grid; g.fillRect(0, y, W, 1);
+        g.fillStyle = this.colors.faint; g.fillText((i * st).toFixed(dp).replace("-", "\u2212"), W - 4, y);
+      }
+      g.textAlign = "left";
+    }
 
     // time axis
     g.fillStyle = this.colors.rule; g.fillRect(0, ph, W, 1);
@@ -435,7 +552,7 @@ export class Labeler {
     g.textBaseline = "top";
     const secs = (this.v1 - this.v0) / this.rate;
     const step = niceStep(secs / Math.max(1, W / 110));
-    const first = Math.ceil(this.v0 / this.rate / step) * step;
+    const first = Math.ceil((this.v0 / this.rate + this.dayStart) / step) * step - this.dayStart;
     for (let t = first; t <= this.v1 / this.rate; t += step) {
       const x = this.xOf(t * this.rate);
       g.fillStyle = this.colors.grid; g.fillRect(x, 0, 1, ph);
@@ -444,24 +561,41 @@ export class Labeler {
 
     // lanes, one per source; yours first
     const srcs = this.sources();
+    const laneName = (src: string) => src === this.user ? `${src} (you)` : src;
+    const laneFont = (src: string) => (src === this.user ? "600 " : "") + "11px system-ui, sans-serif";
+    const laneW = (src: string) => { const f = g.font; g.font = laneFont(src); const w = g.measureText(laneName(src)).width + 16; g.font = f; return w; };
     srcs.forEach((src, i) => {
       const y = ph + AXIS_H + i * LANE_H;
       g.fillStyle = this.colors.rule; g.fillRect(0, y, W, 1);
+      const seen: [Ev, number, number][] = [];
       for (const e of this.events.values()) {
         if (e.deleted || e.source !== src) continue;
         const a = this.xOf(this.sOfNs(e.start_ns)), b = this.xOf(this.sOfNs(e.end_ns));
-        if (b < 0 || a > W) continue;
+        if (b >= 0 && a <= W) seen.push([e, a, b]);
+      }
+      const tall = src === this.user ? new Map<string, number>() : crowded(seen);
+      seen.sort((p, q) => (q[2] - q[1]) - (p[2] - p[1]));       // short ones on top, and in full color, so they are not lost from afar
+      for (const [e, a, b] of seen) {
+        const h = (LANE_H - 8) * (tall.get(e.id) ?? 1);
         g.fillStyle = this.color(e.label);
-        g.globalAlpha = src === this.user ? 0.9 : 0.45;
-        g.fillRect(a, y + 4, Math.max(2, b - a), LANE_H - 8);
+        g.globalAlpha = src === this.user || b - a < SHORT ? 0.9 : 0.45;
+        g.fillRect(a, y + LANE_H - 4 - h, Math.max(2, b - a), h);
         g.globalAlpha = 1;
+        const la = Math.max(a, 0) + 5, room = Math.min(b, W) - la - 4;
+        if (room > 24) {
+          g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle"; g.fillStyle = src === this.user ? "#fff" : this.colors.ink;
+          // the lane's own name sits at the left edge
+          const x = la < laneW(src) ? laneW(src) : la, text = clip(g, e.label, Math.min(b, W) - x - 4);
+          if (text) g.fillText(text, x, y + LANE_H / 2);
+          g.textBaseline = "top";
+        }
         if (e.id === this.sel) {
           g.strokeStyle = this.colors.sel; g.lineWidth = 2;
           g.strokeRect(a - 1, y + 3, Math.max(2, b - a) + 2, LANE_H - 6);
         }
       }
-      const name = src === this.user ? `${src} (you)` : `${src} · read only`;
-      g.font = (src === this.user ? "600 " : "") + "11px system-ui, sans-serif";
+      const name = laneName(src);
+      g.font = laneFont(src);
       g.textBaseline = "middle";
       g.fillStyle = this.colors.paper; g.globalAlpha = 0.85;
       g.fillRect(2, y + 5, g.measureText(name).width + 8, LANE_H - 10);
@@ -493,12 +627,19 @@ export class Labeler {
   private drawOverview() {
     const o = this.overview, g = this.fit(o), W = o.clientWidth, H = o.clientHeight, c = this.rec.channels.length;
     g.clearRect(0, 0, W, H);
-    const col = this.columns(0, this.rec.n_samples, Math.max(1, Math.round(W)), this.rec.levels - 1);
+    // the coarsest level can be a lot coarser than the strip is wide; the one below it is eight tiles at most
+    const top = this.rec.levels - 1, level = top && this.tiles.binsPerLevel[top] < W ? top - 1 : top;
+    for (let i = 0; i * this.rec.tile < this.tiles.binsPerLevel[level]; i++) this.tiles.get(level, i);
+    const col = this.columns(0, this.rec.n_samples, Math.max(1, Math.round(W)), level);
+    const range = Array.from({ length: c }, () => [Infinity, -Infinity]);       // its own, whatever the height below is fitted to
+    for (let i = 0; i < col.lo.length; i++) { const r = range[i % c]; if (col.lo[i] < r[0]) r[0] = col.lo[i]; if (col.hi[i] > r[1]) r[1] = col.hi[i]; }
+    const all = range.slice(0, this.vis), least = Math.min(...all.map((r) => r[0])), most = Math.max(...all.map((r) => r[1]));
     const yOf = (v: number, ch: number) => {
-      const lo = this.chLo[ch] ?? this.yLo, hi = this.chHi[ch] ?? this.yHi;
-      return (H - 8) - ((v - lo) / (hi - lo)) * (H - 12);
+      const [lo, hi] = this.stacked ? range[ch] : [least, most];
+      return (H - 8) - ((v - lo) / (hi - lo || 1)) * (H - 12);
     };
-    for (let ch = 0; ch < c; ch++) {
+    for (let x = 0; x < W; x++) if (col.state[x] === 2) { g.fillStyle = this.hatch!; g.fillRect(x, 0, 1, H); }
+    for (let ch = 0; ch < this.vis; ch++) {
       g.fillStyle = this.colors[`c${ch % 6}`]; g.globalAlpha = 0.55;
       for (let x = 0; x < W; x++) {
         const a = col.lo[x * c + ch], b = col.hi[x * c + ch];
@@ -523,14 +664,29 @@ export class Labeler {
 
   private fmtTime(t: number, step: number) {
     if (this.rec.clock === "wall") {
-      const d = new Date(this.rec.start_ns / 1e6 + t * 1000);
-      const hms = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: step < 60 ? "2-digit" : undefined, hour12: false });
-      return step < 1 ? `${hms}.${String(d.getMilliseconds()).padStart(3, "0").slice(0, step < 0.1 ? 2 : 1)}` : hms;
+      return this.clock({ hour: "numeric", minute: "2-digit", second: step < 60 ? "2-digit" : undefined,
+        fractionalSecondDigits: step >= 1 ? undefined : step < 0.1 ? 2 : 1 } as Intl.DateTimeFormatOptions).format(this.rec.start_ns / 1e6 + t * 1000 + 0.01);
     }
     return fmtClock(t, step);
   }
 
+  /** Buttons that would do nothing are off; on a phone they are not there. */
+  private renderTools() {
+    const sel = this.sel ? this.events.get(this.sel) : null, mine = sel?.source === this.user;
+    const set = (a: string, off: boolean, on = false) => {
+      const b = this.root.querySelector<HTMLButtonElement>(`[data-act="${a}"]`)!;
+      if (b.disabled !== off) b.disabled = off;
+      b.classList.toggle("on", on);
+    };
+    set("draw", false, this.drawMode);
+    set("tall", false, this.autoscale);
+    set("copy", !sel || mine); set("copyvis", !sel || mine); set("del", !mine);
+    set("undo", !this.undoStack.length); set("redo", !this.redoStack.length);
+    set("fit", this.v0 <= 0 && this.v1 >= this.rec.n_samples);
+  }
+
   private renderStatus(level: number, sharp: boolean) {
+    this.renderTools();
     const span = (this.v1 - this.v0) / this.rate;
     const sel = this.sel ? this.events.get(this.sel) : null;
     const selTxt = sel ? ` · selected ${sel.source}: ${sel.label} ${fmtDur((sel.end_ns - sel.start_ns) / 1e9)}` : "";
@@ -538,7 +694,7 @@ export class Labeler {
     const st = this.showStats
       ? ` · level ${level}${sharp ? "" : " (loading)"} · first frame ${this.stats.firstFrame.toFixed(0)} ms · sharp ${this.stats.sharp.toFixed(0)} ms · frame ${avg(this.stats.frames).toFixed(1)} ms`
       : "";
-    this.status.textContent = `view ${fmtDur(span)} · label ${this.curLabel || "none"}${this.drawMode ? " · DRAW" : ""}${this.autoscale ? " · autoscale" : ""}${this.stacked ? " · stacked" : ""}${selTxt} · ${save}${st}`;
+    this.status.textContent = `view ${fmtDur(span)} · ${this.curLabel ? `label ${this.curLabel}` : "no labels yet"}${this.drawMode ? " · drag to draw" : ""}${this.stacked ? " · stacked" : ""}${selTxt} · ${save}${st}`;
   }
 
   // ------------------------------------------------------------ pointer
@@ -576,12 +732,15 @@ export class Labeler {
     const tol = e.pointerType === "touch" ? 14 : 6;
     const hit = this.hitEvent(x, y, tol);
     const lane = this.laneAt(y);
-    if (hit && hit.ev.source === this.user) {
+    // With a finger, a label that fills the screen must not come along when you only want to move on: tap it first,
+    // then pull its edges, or drag it in its own lane.
+    const held = e.pointerType !== "touch" || (hit?.ev.id === this.sel && (hit?.part !== "body" || lane !== null)) || (lane === this.user && hit?.part === "body");
+    if (hit && hit.ev.source === this.user && held && !(this.drawMode && lane === null && hit.part === "body")) {
       this.sel = hit.ev.id;
       if (hit.part === "body") this.mode = { kind: "move", id: hit.ev.id, x0: x, s0: this.sOfNs(hit.ev.start_ns), s1: this.sOfNs(hit.ev.end_ns), moved: false };
       else this.mode = { kind: "resize", id: hit.ev.id, edge: hit.part };
       this.stash = { label: hit.ev.label, start_ns: hit.ev.start_ns, end_ns: hit.ev.end_ns };
-    } else if (!hit && (e.shiftKey || this.drawMode || lane === this.user)) {
+    } else if ((!hit && (e.shiftKey || lane === this.user)) || (this.drawMode && lane === null)) {
       const s = this.sOf(x);
       this.mode = { kind: "create", x0: x, s0: s, s1: s };
     } else {
@@ -632,6 +791,7 @@ export class Labeler {
 
   private cursorFor(x: number, y: number, shift: boolean) {
     const hit = this.hitEvent(x, y);
+    if (this.drawMode && y < this.plotH() && hit?.part !== "start" && hit?.part !== "end") return "crosshair";
     if (hit && hit.ev.source === this.user) return hit.part === "body" ? "move" : "ew-resize";
     if (hit) return "pointer";
     if (shift || this.drawMode || this.laneAt(y) === this.user) return "crosshair";
@@ -677,7 +837,7 @@ export class Labeler {
   // ------------------------------------------------------------ edits
 
   private async guard<T>(p: Promise<T>): Promise<T | null> {
-    this.saving++; this.invalidate();
+    this.saving++; this.saves++; this.invalidate();
     try { return await p; }
     catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -688,7 +848,7 @@ export class Labeler {
         await this.reloadEvents();
       }
       return null;
-    } finally { this.saving--; this.invalidate(); }
+    } finally { this.saving--; this.saves++; this.invalidate(); }
   }
 
   private async reloadEvents() {
@@ -701,7 +861,7 @@ export class Labeler {
   private put(e: Ev | null) { if (e) this.events.set(e.id, e); return e; }
 
   private async createEvent(a: number, b: number) {
-    if (!this.curLabel) { this.flash("Add a label first (+ label)."); return; }
+    if (!this.curLabel) { this.flash("Add a label first, then draw with it."); this.root.querySelector<HTMLElement>(".chip.add")?.click(); return; }
     const e = this.put(await this.guard(api.create(this.rec.id, { label: this.curLabel, start_ns: this.nsOfS(a), end_ns: this.nsOfS(b) })));
     if (e) { this.sel = e.id; this.pushOp({ t: "create", id: e.id }); }
   }
@@ -729,6 +889,7 @@ export class Labeler {
 
   private async undo() {
     const op = this.undoStack.pop(); if (!op) return;
+    if ((op.t === "copy" ? op.ids : [op.id]).some((id) => !this.events.has(id))) { this.flash("That event was deleted on another screen."); this.invalidate(); return; }
     const v = (id: string) => this.events.get(id)!.version;
     let ok = true;
     if (op.t === "create") ok = !!this.put(await this.guard(api.remove(op.id, v(op.id))));
@@ -741,6 +902,7 @@ export class Labeler {
 
   private async redo() {
     const op = this.redoStack.pop(); if (!op) return;
+    if ((op.t === "copy" ? op.ids : [op.id]).some((id) => !this.events.has(id))) { this.flash("That event was deleted on another screen."); this.invalidate(); return; }
     const v = (id: string) => this.events.get(id)!.version;
     let ok = true;
     if (op.t === "create") ok = !!this.put(await this.guard(api.restore(op.id, v(op.id))));
@@ -752,7 +914,7 @@ export class Labeler {
   }
 
   private pickLabel(i: number) {
-    const l = this.labels[i]; if (!l) return;
+    const l = this.mine()[i]; if (!l) return;
     this.curLabel = l.name;
     const ev = this.sel ? this.events.get(this.sel) : null;
     if (ev && ev.source === this.user && ev.label !== l.name) {
@@ -791,12 +953,15 @@ export class Labeler {
         break;
       }
       case "help": this.help.hidden = !this.help.hidden; break;
-      case "draw": this.drawMode = !this.drawMode; this.root.querySelector('[data-act="draw"]')!.classList.toggle("on", this.drawMode); break;
+      case "draw":
+        if (!this.curLabel && !this.drawMode) { this.flash("Add a label first, then draw with it."); this.root.querySelector<HTMLElement>(".chip.add")?.click(); break; }
+        this.drawMode = !this.drawMode; break;
       case "copy": if (ev && ev.source !== this.user) this.copy([ev.id]); break;
       case "copyvis": this.copy(this.visibleOf(ev && ev.source !== this.user ? ev.source : this.sources().find((s) => s !== this.user) ?? "").map((e) => e.id)); break;
       case "del": this.deleteSel(); break;
       case "undo": this.undo(); break;
       case "redo": this.redo(); break;
+      case "tall": this.autoscale = !this.autoscale; remember("tall", this.autoscale ? "1" : "0"); break;
       case "fit": this.setView(0, this.rec.n_samples); break;
     }
     this.invalidate();
@@ -827,7 +992,7 @@ export class Labeler {
     else if (k === "U") this.redo();
     else if (k === "j") this.act("next");
     else if (k === "k") this.act("prev");
-    else if (k === "a") this.autoscale = !this.autoscale;
+    else if (k === "a") this.act("tall");
     else if (k === "l") this.stacked = !this.stacked;
     else if (k === "d") this.act("draw");
     else if (k === "s") this.showStats = !this.showStats;
@@ -858,9 +1023,37 @@ const HELP = `<h3>Keys</h3><dl>
 <dt>c &nbsp; C</dt><dd>copy selected into your layer; copy every visible event of that layer</dd>
 <dt>u &nbsp; U</dt><dd>undo, redo (also ⌘Z, ⇧⌘Z)</dd>
 <dt>j &nbsp; k</dt><dd>next, previous recording</dd>
-<dt>a &nbsp; l</dt><dd>autoscale y to the view; stack channels in their own bands or overlay them</dd>
-<dt>d &nbsp; s</dt><dd>draw mode for touch; speed readout</dd>
+<dt>a &nbsp; l</dt><dd>fit the height to what is on screen; stack channels in their own bands or overlay them</dd>
+<dt>d &nbsp; s</dt><dd>draw by dragging, also with a finger; speed readout</dd>
 <dt>Esc</dt><dd>deselect, then back to the list</dd></dl>`;
+
+/** As much of a word as fits, or nothing when that says nothing. */
+function clip(g: CanvasRenderingContext2D, s: string, room: number) {
+  if (g.measureText(s).width <= room) return s;
+  while (s.length > 2 && g.measureText(s + "…").width > room) s = s.slice(0, -1);
+  return s.length > 2 ? s.trimEnd() + "…" : "";
+}
+
+/** Slanted lines, the usual sign for "nothing here". */
+function hatch(g: CanvasRenderingContext2D, color: string) {
+  const c = document.createElement("canvas"), k = 8;
+  c.width = c.height = k;
+  const p = c.getContext("2d")!;
+  p.strokeStyle = color; p.lineWidth = 1.5;
+  p.beginPath();
+  for (const d of [-k, 0, k]) { p.moveTo(d, k); p.lineTo(d + k, 0); }
+  p.stroke();
+  return g.createPattern(c, "repeat");
+}
+
+function heightStep(raw: number) {
+  const p = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * (1 - 1e-9)) ?? 10 * p;
+}
+
+/** Small conveniences for this browser only; it may refuse to keep them. */
+function recall(k: string) { try { return localStorage.getItem("label." + k); } catch { return null; } }
+function remember(k: string, v: string) { try { localStorage.setItem("label." + k, v); } catch { /* no storage */ } }
 
 function niceStep(raw: number) {
   const steps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
@@ -880,3 +1073,23 @@ export function fmtDur(sec: number) {
 function avg(xs: number[]) { return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0; }
 function findLastIndex<T>(xs: T[], f: (x: T) => boolean) { for (let i = xs.length - 1; i >= 0; i--) if (f(xs[i])) return i; return -1; }
 export function esc(s: string) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!)); }
+
+const SHORT = 6; // px
+
+/** Short pieces that run together on screen would look like one long one. Each run gets a height instead: the share of
+ *  the run its pieces really cover. A piece by itself is not in here and keeps the full height. */
+function crowded(seen: [Ev, number, number][]) {
+  const out = new Map<string, number>(), runs = new Map<string, [Ev, number, number][]>();
+  const close = (run: [Ev, number, number][]) => {
+    if (run.length < 2) return;
+    const wide = Math.max(1, run[run.length - 1][2] - run[0][1]), there = run.reduce((n, [, a, b]) => n + b - a, 0);
+    for (const [e] of run) out.set(e.id, Math.min(1, Math.max(0.2, there / wide)));
+  };
+  for (const p of seen.filter(([, a, b]) => b - a < SHORT).sort((p, q) => p[1] - q[1])) {
+    const run = runs.get(p[0].label), last = run?.[run.length - 1];
+    if (run && last && p[1] - Math.max(last[2], last[1] + 2) < 1) run.push(p);
+    else { if (run) close(run); runs.set(p[0].label, [p]); }
+  }
+  runs.forEach(close);
+  return out;
+}

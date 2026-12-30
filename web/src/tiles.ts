@@ -10,13 +10,26 @@ export class Tiles {
   private inflight = new Set<string>();
   private queue: string[] = [];
   private failed = new Map<string, number>(); // key -> time it may be retried
-  readonly binsPerLevel: number[];
+  private stale = new Set<string>(); // shown until the new one is here
+  binsPerLevel: number[] = [];
 
   constructor(
-    readonly recId: string, readonly n: number, readonly channels: number,
-    readonly levels: number, readonly tileSize: number, private onLoad: () => void,
-  ) {
-    this.binsPerLevel = Array.from({ length: levels }, (_, k) => Math.ceil(n / FANOUT ** k));
+    readonly recId: string, private n: number, readonly channels: number,
+    private levels: number, readonly tileSize: number, private rev: number, private onLoad: () => void,
+  ) { this.count(); }
+
+  private count() { this.binsPerLevel = Array.from({ length: this.levels }, (_, k) => Math.ceil(this.n / FANOUT ** k)); }
+
+  private full(level: number, index: number, n = this.n) { return (index + 1) * this.tileSize * FANOUT ** level <= n; }
+
+  /** The recording got longer, or (rev) holes in it were filled. */
+  grow(n: number, levels: number, rev: number) {
+    for (const k of [...this.cache.keys(), ...this.inflight]) {
+      const [level, index] = k.split(":").map(Number);
+      if (rev !== this.rev || !this.full(level, index)) this.stale.add(k);
+    }
+    this.n = n; this.levels = levels; this.rev = rev;
+    this.count();
   }
 
   private key(level: number, index: number) { return `${level}:${index}`; }
@@ -25,9 +38,9 @@ export class Tiles {
   get(level: number, index: number): Float32Array | undefined {
     const k = this.key(level, index);
     const t = this.cache.get(k);
-    if (t) { this.cache.delete(k); this.cache.set(k, t); return t; }
-    this.want(level, index);
-    return undefined;
+    if (t) { this.cache.delete(k); this.cache.set(k, t); }
+    if (!t || this.stale.has(k)) this.want(level, index);
+    return t;
   }
 
   peek(level: number, index: number): Float32Array | undefined {
@@ -38,7 +51,7 @@ export class Tiles {
     if (level < 0 || level >= this.levels || index < 0) return;
     if (index * this.tileSize >= this.binsPerLevel[level]) return;
     const k = this.key(level, index);
-    if (this.cache.has(k) || this.inflight.has(k)) return;
+    if ((this.cache.has(k) && !this.stale.has(k)) || this.inflight.has(k)) return;
     const retryAt = this.failed.get(k);
     if (retryAt !== undefined && performance.now() < retryAt) return;
     const at = this.queue.indexOf(k);
@@ -58,8 +71,10 @@ export class Tiles {
     while (this.inflight.size < MAX_INFLIGHT && this.queue.length) {
       const k = this.queue.pop()!;
       this.inflight.add(k);
-      const [level, index] = k.split(":");
-      fetch(`/api/recordings/${this.recId}/tiles/${level}/${index}`)
+      const [level, index] = k.split(":").map(Number);
+      this.stale.delete(k); // set again if the recording grows while this is on its way
+      const q = [this.full(level, index) ? "" : `n=${this.n}`, this.rev ? `rev=${this.rev}` : ""].filter(Boolean).join("&");
+      fetch(`/api/recordings/${this.recId}/tiles/${level}/${index}${q && "?" + q}`)
         .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
         .then((buf) => {
           this.cache.set(k, new Float32Array(buf));
@@ -67,7 +82,7 @@ export class Tiles {
           this.evict();
           this.onLoad();
         })
-        .catch(() => { this.failed.set(k, performance.now() + 2000); setTimeout(() => this.onLoad(), 2100); })
+        .catch(() => { if (this.cache.has(k)) this.stale.add(k); this.failed.set(k, performance.now() + 2000); setTimeout(() => this.onLoad(), 2100); })
         .finally(() => { this.inflight.delete(k); this.pump(); });
     }
   }
@@ -77,7 +92,7 @@ export class Tiles {
     const pinned = this.key(this.levels - 1, 0);
     for (const k of this.cache.keys()) {
       if (this.cache.size <= MAX_TILES) break;
-      if (k !== pinned) this.cache.delete(k);
+      if (k !== pinned) { this.cache.delete(k); this.stale.delete(k); }
     }
   }
 
