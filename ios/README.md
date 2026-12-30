@@ -3,10 +3,13 @@
 A native app for one person who labels: open a recording from your Label server, slide the signal under the
 playhead, and mark what happened with one thumb.
 
+![Marking, pulling, a conflict, offline, a whole day. All demo data.](screens.png)
+
 - **Move**: drag. Pinch zooms where your fingers are, tapping twice zooms in there, tapping with two fingers zooms
   out. With one thumb: tap, then keep the second tap down and slide. The strip on top is the whole recording; tap or
   drag on it to jump.
-- **Mark**: tap a label to start it at the playhead, move on, tap it again to end it.
+- **Mark**: tap a label to start it at the playhead, move on, tap it again to end it. For a new one tap +, type any
+  name, and it starts there.
 - **Change**: tap a label to select it. Pull the handles, or hold it and slide it; both snap to other labels and to
   the playhead. The buttons below split it, start or end it at the playhead, rename or delete it. Tap the time to go
   to another one.
