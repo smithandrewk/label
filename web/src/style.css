@@ -16,6 +16,7 @@ button, .btn {
 }
 button:hover, .btn:hover { border-color: var(--faint); }
 button:focus-visible, .btn:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:disabled { opacity: 0.4; cursor: default; }
 button.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 .spacer { flex: 1; }
 .muted { color: var(--faint); }
@@ -43,7 +44,7 @@ tbody tr:hover { background: var(--panel); }
 .empty { padding: 24px 12px; color: var(--soft); }
 
 /* labeler */
-.lab { height: 100%; display: grid; grid-template-rows: auto 48px 1fr auto auto; position: relative; }
+.lab { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 48px 1fr auto auto; position: relative; }
 .lab canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
 .overview { border-bottom: 1px solid var(--rule); cursor: pointer; }
 .main { cursor: grab; min-height: 0; }
@@ -64,4 +65,10 @@ tbody tr:hover { background: var(--panel); }
 .help dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: 13px; }
 .help dt { font: 12px ui-monospace, monospace; color: var(--soft); }
 .help dd { margin: 0; }
-@media (max-width: 640px) { .t-meta { display: none; } .tools button { padding: 5px 8px; } }
+@media (max-width: 640px) {
+  .title { white-space: normal; line-height: 1.25; }
+  .t-meta { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tools button { padding: 8px 11px; }
+  .tools button:disabled { display: none; }
+  .chip-input { font-size: 16px; } /* below 16 iOS zooms the page in */
+}

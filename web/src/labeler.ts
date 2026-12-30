@@ -37,7 +37,7 @@ export class Labeler {
   private v1 = 1;
   private yLo = -1;
   private yHi = 1;
-  private autoscale = false;
+  private autoscale = recall("tall") !== "0";
   private stacked = false;
   private chLo: number[] = [];
   private chHi: number[] = [];
@@ -92,13 +92,14 @@ export class Labeler {
       <div class="tools">
         <div class="chips"></div>
         <div class="spacer"></div>
-        <button data-act="draw" title="Touch: drag draws an event">Draw</button>
+        <button data-act="draw" title="Drag on the signal to mark an event (d)">Draw</button>
+        <button data-act="tall" title="Fit the height to what is on screen (a)">Fit height</button>
         <button data-act="copy" title="Copy selected into your layer (c)">Copy</button>
         <button data-act="copyvis" title="Copy every visible event of that layer into yours (C)">Copy visible</button>
         <button data-act="del" title="Delete (Del)">Delete</button>
         <button data-act="undo" title="Undo (u)">Undo</button>
         <button data-act="redo" title="Redo (U)">Redo</button>
-        <button data-act="fit" title="Whole recording (0)">Fit</button>
+        <button data-act="fit" title="Whole recording (0)">Show all</button>
       </div>
       <footer class="status"></footer>
       <div class="toast" hidden></div>
@@ -278,20 +279,23 @@ export class Labeler {
     input.placeholder = "new label";
     btn.replaceWith(input);
     input.focus();
+    let over = false;
     const done = async (save: boolean) => {
+      if (over) return;
+      over = true;
       const name = input.value.trim();
       if (save && name) {
-        this.labels = await api.addLabel(this.rec.dataset, name);
-        this.curLabel = name;
+        try { this.labels = await api.addLabel(this.rec.dataset, name); this.curLabel = name; }
+        catch (err) { this.flash(`Not saved: ${(err as Error).message}`); }
       }
-      this.renderChips();
+      this.renderChips(); this.invalidate();
     };
     input.addEventListener("keydown", (e) => {
       e.stopPropagation();
       if (e.key === "Enter") done(true);
       if (e.key === "Escape") done(false);
     });
-    input.addEventListener("blur", () => done(false));
+    input.addEventListener("blur", () => done(true)); // on a phone, tapping elsewhere is how you finish typing
   }
 
   // ------------------------------------------------------------ geometry
@@ -525,6 +529,19 @@ export class Labeler {
       g.fillText(name, this.stacked ? 6 : 6 + ch * 28, y + 4);
     });
 
+    // what the height means, unless the channels each have a scale of their own
+    if (!this.stacked && this.yHi > this.yLo) {
+      const st = heightStep((this.yHi - this.yLo) / Math.max(2, ph / 70)), dp = Math.max(0, Math.ceil(-Math.log10(st) - 1e-9));
+      g.textAlign = "right"; g.textBaseline = "bottom";
+      for (let i = Math.ceil(this.yLo / st); i * st < this.yHi; i++) {
+        const y = yOf(i * st, 0);
+        if (y < 30) continue;
+        g.fillStyle = this.colors.grid; g.fillRect(0, y, W, 1);
+        g.fillStyle = this.colors.faint; g.fillText((i * st).toFixed(dp).replace("-", "\u2212"), W - 4, y);
+      }
+      g.textAlign = "left";
+    }
+
     // time axis
     g.fillStyle = this.colors.rule; g.fillRect(0, ph, W, 1);
     g.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -546,13 +563,19 @@ export class Labeler {
     srcs.forEach((src, i) => {
       const y = ph + AXIS_H + i * LANE_H;
       g.fillStyle = this.colors.rule; g.fillRect(0, y, W, 1);
+      const seen: [Ev, number, number][] = [];
       for (const e of this.events.values()) {
         if (e.deleted || e.source !== src) continue;
         const a = this.xOf(this.sOfNs(e.start_ns)), b = this.xOf(this.sOfNs(e.end_ns));
-        if (b < 0 || a > W) continue;
+        if (b >= 0 && a <= W) seen.push([e, a, b]);
+      }
+      const tall = src === this.user ? new Map<string, number>() : crowded(seen);
+      seen.sort((p, q) => (q[2] - q[1]) - (p[2] - p[1]));       // short ones on top, and in full color, so they are not lost from afar
+      for (const [e, a, b] of seen) {
+        const h = (LANE_H - 8) * (tall.get(e.id) ?? 1);
         g.fillStyle = this.color(e.label);
-        g.globalAlpha = src === this.user ? 0.9 : 0.45;
-        g.fillRect(a, y + 4, Math.max(2, b - a), LANE_H - 8);
+        g.globalAlpha = src === this.user || b - a < SHORT ? 0.9 : 0.45;
+        g.fillRect(a, y + LANE_H - 4 - h, Math.max(2, b - a), h);
         g.globalAlpha = 1;
         const la = Math.max(a, 0) + 5, room = Math.min(b, W) - la - 4;
         if (room > 24) {
@@ -600,10 +623,16 @@ export class Labeler {
   private drawOverview() {
     const o = this.overview, g = this.fit(o), W = o.clientWidth, H = o.clientHeight, c = this.rec.channels.length;
     g.clearRect(0, 0, W, H);
-    const col = this.columns(0, this.rec.n_samples, Math.max(1, Math.round(W)), this.rec.levels - 1);
+    // the coarsest level can be a lot coarser than the strip is wide; the one below it is eight tiles at most
+    const top = this.rec.levels - 1, level = top && this.tiles.binsPerLevel[top] < W ? top - 1 : top;
+    for (let i = 0; i * this.rec.tile < this.tiles.binsPerLevel[level]; i++) this.tiles.get(level, i);
+    const col = this.columns(0, this.rec.n_samples, Math.max(1, Math.round(W)), level);
+    const range = Array.from({ length: c }, () => [Infinity, -Infinity]);       // its own, whatever the height below is fitted to
+    for (let i = 0; i < col.lo.length; i++) { const r = range[i % c]; if (col.lo[i] < r[0]) r[0] = col.lo[i]; if (col.hi[i] > r[1]) r[1] = col.hi[i]; }
+    const all = range.slice(0, this.vis), least = Math.min(...all.map((r) => r[0])), most = Math.max(...all.map((r) => r[1]));
     const yOf = (v: number, ch: number) => {
-      const lo = this.chLo[ch] ?? this.yLo, hi = this.chHi[ch] ?? this.yHi;
-      return (H - 8) - ((v - lo) / (hi - lo)) * (H - 12);
+      const [lo, hi] = this.stacked ? range[ch] : [least, most];
+      return (H - 8) - ((v - lo) / (hi - lo || 1)) * (H - 12);
     };
     for (let x = 0; x < W; x++) if (col.state[x] === 2) { g.fillStyle = this.hatch!; g.fillRect(x, 0, 1, H); }
     for (let ch = 0; ch < this.vis; ch++) {
@@ -637,7 +666,23 @@ export class Labeler {
     return fmtClock(t, step);
   }
 
+  /** Buttons that would do nothing are off; on a phone they are not there. */
+  private renderTools() {
+    const sel = this.sel ? this.events.get(this.sel) : null, mine = sel?.source === this.user;
+    const set = (a: string, off: boolean, on = false) => {
+      const b = this.root.querySelector<HTMLButtonElement>(`[data-act="${a}"]`)!;
+      if (b.disabled !== off) b.disabled = off;
+      b.classList.toggle("on", on);
+    };
+    set("draw", false, this.drawMode);
+    set("tall", false, this.autoscale);
+    set("copy", !sel || mine); set("copyvis", !sel || mine); set("del", !mine);
+    set("undo", !this.undoStack.length); set("redo", !this.redoStack.length);
+    set("fit", this.v0 <= 0 && this.v1 >= this.rec.n_samples);
+  }
+
   private renderStatus(level: number, sharp: boolean) {
+    this.renderTools();
     const span = (this.v1 - this.v0) / this.rate;
     const sel = this.sel ? this.events.get(this.sel) : null;
     const selTxt = sel ? ` · selected ${sel.source}: ${sel.label} ${fmtDur((sel.end_ns - sel.start_ns) / 1e9)}` : "";
@@ -645,7 +690,7 @@ export class Labeler {
     const st = this.showStats
       ? ` · level ${level}${sharp ? "" : " (loading)"} · first frame ${this.stats.firstFrame.toFixed(0)} ms · sharp ${this.stats.sharp.toFixed(0)} ms · frame ${avg(this.stats.frames).toFixed(1)} ms`
       : "";
-    this.status.textContent = `view ${fmtDur(span)} · label ${this.curLabel || "none"}${this.drawMode ? " · DRAW" : ""}${this.autoscale ? " · autoscale" : ""}${this.stacked ? " · stacked" : ""}${selTxt} · ${save}${st}`;
+    this.status.textContent = `view ${fmtDur(span)} · ${this.curLabel ? `label ${this.curLabel}` : "no labels yet"}${this.drawMode ? " · drag to draw" : ""}${this.stacked ? " · stacked" : ""}${selTxt} · ${save}${st}`;
   }
 
   // ------------------------------------------------------------ pointer
@@ -683,12 +728,15 @@ export class Labeler {
     const tol = e.pointerType === "touch" ? 14 : 6;
     const hit = this.hitEvent(x, y, tol);
     const lane = this.laneAt(y);
-    if (hit && hit.ev.source === this.user) {
+    // With a finger, a label that fills the screen must not come along when you only want to move on: tap it first,
+    // then pull its edges, or drag it in its own lane.
+    const held = e.pointerType !== "touch" || (hit?.ev.id === this.sel && (hit?.part !== "body" || lane !== null)) || (lane === this.user && hit?.part === "body");
+    if (hit && hit.ev.source === this.user && held && !(this.drawMode && lane === null && hit.part === "body")) {
       this.sel = hit.ev.id;
       if (hit.part === "body") this.mode = { kind: "move", id: hit.ev.id, x0: x, s0: this.sOfNs(hit.ev.start_ns), s1: this.sOfNs(hit.ev.end_ns), moved: false };
       else this.mode = { kind: "resize", id: hit.ev.id, edge: hit.part };
       this.stash = { label: hit.ev.label, start_ns: hit.ev.start_ns, end_ns: hit.ev.end_ns };
-    } else if (!hit && (e.shiftKey || this.drawMode || lane === this.user)) {
+    } else if ((!hit && (e.shiftKey || lane === this.user)) || (this.drawMode && lane === null)) {
       const s = this.sOf(x);
       this.mode = { kind: "create", x0: x, s0: s, s1: s };
     } else {
@@ -739,6 +787,7 @@ export class Labeler {
 
   private cursorFor(x: number, y: number, shift: boolean) {
     const hit = this.hitEvent(x, y);
+    if (this.drawMode && y < this.plotH() && hit?.part !== "start" && hit?.part !== "end") return "crosshair";
     if (hit && hit.ev.source === this.user) return hit.part === "body" ? "move" : "ew-resize";
     if (hit) return "pointer";
     if (shift || this.drawMode || this.laneAt(y) === this.user) return "crosshair";
@@ -808,7 +857,7 @@ export class Labeler {
   private put(e: Ev | null) { if (e) this.events.set(e.id, e); return e; }
 
   private async createEvent(a: number, b: number) {
-    if (!this.curLabel) { this.flash("Add a label first (+ label)."); return; }
+    if (!this.curLabel) { this.flash("Add a label first, then draw with it."); this.root.querySelector<HTMLElement>(".chip.add")?.click(); return; }
     const e = this.put(await this.guard(api.create(this.rec.id, { label: this.curLabel, start_ns: this.nsOfS(a), end_ns: this.nsOfS(b) })));
     if (e) { this.sel = e.id; this.pushOp({ t: "create", id: e.id }); }
   }
@@ -898,12 +947,15 @@ export class Labeler {
         break;
       }
       case "help": this.help.hidden = !this.help.hidden; break;
-      case "draw": this.drawMode = !this.drawMode; this.root.querySelector('[data-act="draw"]')!.classList.toggle("on", this.drawMode); break;
+      case "draw":
+        if (!this.curLabel && !this.drawMode) { this.flash("Add a label first, then draw with it."); this.root.querySelector<HTMLElement>(".chip.add")?.click(); break; }
+        this.drawMode = !this.drawMode; break;
       case "copy": if (ev && ev.source !== this.user) this.copy([ev.id]); break;
       case "copyvis": this.copy(this.visibleOf(ev && ev.source !== this.user ? ev.source : this.sources().find((s) => s !== this.user) ?? "").map((e) => e.id)); break;
       case "del": this.deleteSel(); break;
       case "undo": this.undo(); break;
       case "redo": this.redo(); break;
+      case "tall": this.autoscale = !this.autoscale; remember("tall", this.autoscale ? "1" : "0"); break;
       case "fit": this.setView(0, this.rec.n_samples); break;
     }
     this.invalidate();
@@ -934,7 +986,7 @@ export class Labeler {
     else if (k === "U") this.redo();
     else if (k === "j") this.act("next");
     else if (k === "k") this.act("prev");
-    else if (k === "a") this.autoscale = !this.autoscale;
+    else if (k === "a") this.act("tall");
     else if (k === "l") this.stacked = !this.stacked;
     else if (k === "d") this.act("draw");
     else if (k === "s") this.showStats = !this.showStats;
@@ -965,8 +1017,8 @@ const HELP = `<h3>Keys</h3><dl>
 <dt>c &nbsp; C</dt><dd>copy selected into your layer; copy every visible event of that layer</dd>
 <dt>u &nbsp; U</dt><dd>undo, redo (also ⌘Z, ⇧⌘Z)</dd>
 <dt>j &nbsp; k</dt><dd>next, previous recording</dd>
-<dt>a &nbsp; l</dt><dd>autoscale y to the view; stack channels in their own bands or overlay them</dd>
-<dt>d &nbsp; s</dt><dd>draw mode for touch; speed readout</dd>
+<dt>a &nbsp; l</dt><dd>fit the height to what is on screen; stack channels in their own bands or overlay them</dd>
+<dt>d &nbsp; s</dt><dd>draw by dragging, also with a finger; speed readout</dd>
 <dt>Esc</dt><dd>deselect, then back to the list</dd></dl>`;
 
 /** As much of a word as fits, or nothing when that says nothing. */
@@ -988,6 +1040,15 @@ function hatch(g: CanvasRenderingContext2D, color: string) {
   return g.createPattern(c, "repeat");
 }
 
+function heightStep(raw: number) {
+  const p = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * (1 - 1e-9)) ?? 10 * p;
+}
+
+/** Small conveniences for this browser only; it may refuse to keep them. */
+function recall(k: string) { try { return localStorage.getItem("label." + k); } catch { return null; } }
+function remember(k: string, v: string) { try { localStorage.setItem("label." + k, v); } catch { /* no storage */ } }
+
 function niceStep(raw: number) {
   const steps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
   return steps.find((s) => s >= raw) ?? 86400;
@@ -1006,3 +1067,23 @@ export function fmtDur(sec: number) {
 function avg(xs: number[]) { return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0; }
 function findLastIndex<T>(xs: T[], f: (x: T) => boolean) { for (let i = xs.length - 1; i >= 0; i--) if (f(xs[i])) return i; return -1; }
 export function esc(s: string) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!)); }
+
+const SHORT = 6; // px
+
+/** Short pieces that run together on screen would look like one long one. Each run gets a height instead: the share of
+ *  the run its pieces really cover. A piece by itself is not in here and keeps the full height. */
+function crowded(seen: [Ev, number, number][]) {
+  const out = new Map<string, number>(), runs = new Map<string, [Ev, number, number][]>();
+  const close = (run: [Ev, number, number][]) => {
+    if (run.length < 2) return;
+    const wide = Math.max(1, run[run.length - 1][2] - run[0][1]), there = run.reduce((n, [, a, b]) => n + b - a, 0);
+    for (const [e] of run) out.set(e.id, Math.min(1, Math.max(0.2, there / wide)));
+  };
+  for (const p of seen.filter(([, a, b]) => b - a < SHORT).sort((p, q) => p[1] - q[1])) {
+    const run = runs.get(p[0].label), last = run?.[run.length - 1];
+    if (run && last && p[1] - Math.max(last[2], last[1] + 2) < 1) run.push(p);
+    else { if (run) close(run); runs.set(p[0].label, [p]); }
+  }
+  runs.forEach(close);
+  return out;
+}
