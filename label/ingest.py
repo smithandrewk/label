@@ -8,6 +8,9 @@ Header (recording.json):
      "origin": "free text, where this came from",
      "events": [{"source": "self-report", "label": "walk", "start_ns": 0, "end_ns": 1800000000000}]}
 
+A sample that is missing is a hole: NaN in every channel. Recordings that arrive piece by
+piece come in through label/feed.py instead.
+
 Event times are nanoseconds from the start of the recording. clock is "wall"
 when start.ns is a real unix time, "synthetic" when the source had no clock.
 
@@ -69,14 +72,20 @@ def check_header(h: dict, n_channels: int) -> None:
     int(h["start"]["ns"])
 
 
+def check_samples(block: np.ndarray) -> None:
+    """A hole is NaN in every channel. Anything else that is not a number is a mistake."""
+    nan = np.isnan(block)
+    if np.isinf(block).any() or (nan.any(axis=1) != nan.all(axis=1)).any():
+        raise ValueError("a sample is either finite in every channel or, for a hole, NaN in every channel")
+
+
 def ingest(conn, root: Path, header: dict, signal: np.ndarray, by: str,
            allow_duplicate: bool = False) -> Result:
     if signal.ndim != 2 or signal.shape[0] == 0:
         raise ValueError(f"signal must be (n_samples, n_channels), got {signal.shape}")
     check_header(header, signal.shape[1])
     for s in range(0, signal.shape[0], CHUNK):
-        if not np.isfinite(signal[s:s + CHUNK]).all():
-            raise ValueError("signal has NaN or infinite samples; fill or cut them before ingest")
+        check_samples(np.asarray(signal[s:s + CHUNK]))
     sha, fp = _hashes(signal)
 
     same = conn.execute("SELECT * FROM recordings WHERE sha256=?", (sha,)).fetchone()
@@ -84,7 +93,8 @@ def ingest(conn, root: Path, header: dict, signal: np.ndarray, by: str,
         raise Duplicate("exact", dict(same))
     near = conn.execute("SELECT * FROM recordings WHERE fingerprint=? AND duplicate_of IS NULL",
                         (fp,)).fetchone()
-    flat = float(np.asarray(signal[:FINGERPRINT_SAMPLES]).std()) < 1e-6
+    head = np.asarray(signal[:FINGERPRINT_SAMPLES])
+    flat = np.isnan(head).all() or float(np.nanstd(head)) < 1e-6
     if near and not flat and not allow_duplicate:
         raise Duplicate("overlapping", dict(near))
     clash = conn.execute("SELECT id FROM recordings WHERE dataset=? AND subject=? AND name=?",

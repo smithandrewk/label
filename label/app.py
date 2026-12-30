@@ -10,13 +10,14 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, events
+from . import db, events, feed
 from .ingest import Duplicate, ingest
-from .store import TILE, Store
+from .store import FANOUT, TILE, Store
 
 
 class Settings:
@@ -54,6 +55,30 @@ class NewLabel(BaseModel):
     dataset: str
     name: str
     color: str | None = None
+
+
+class NewFeed(BaseModel):
+    dataset: str
+    subject: str
+    name: str
+    sample_rate_hz: float
+    channels: list[str]
+    start: dict
+    tz: str | None = None
+    approx: str | None = None
+    origin: str | None = None
+
+
+class LayerEvent(BaseModel):
+    label: str
+    start_ns: int
+    end_ns: int
+    note: str | None = None
+
+
+class Layer(BaseModel):
+    events: list[LayerEvent]
+    colors: dict[str, str] = {}
 
 
 def recording_json(r) -> dict:
@@ -104,7 +129,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_recordings(dataset: str | None = None, subject: str | None = None):
         c = conn()
         try:
-            q, args = "SELECT * FROM recordings WHERE 1=1", []
+            q, args = "SELECT * FROM recordings WHERE n_samples>0", []
             if dataset:
                 q += " AND dataset=?"; args.append(dataset)
             if subject:
@@ -124,14 +149,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             r = rec_or_404(c, rec_id)
             labels = [dict(x) for x in c.execute(
-                "SELECT name, color, ord FROM labels WHERE dataset=? ORDER BY ord", (r["dataset"],))]
+                "SELECT name, color, ord, layer_only FROM labels WHERE dataset=? ORDER BY ord", (r["dataset"],))]
             return {**recording_json(r), "tile": TILE, "labels": labels,
                     "events": events.for_recording(c, rec_id), "user": s.user}
         finally:
             c.close()
 
     @app.get("/api/recordings/{rec_id}/tiles/{level}/{index}")
-    def tile(rec_id: str, level: int, index: int):
+    def tile(rec_id: str, level: int, index: int, n: int | None = None, rev: int = 0):
         c = conn()
         try:
             r = rec_or_404(c, rec_id)
@@ -143,8 +168,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body, count = store.tile(rec_id, level, index, r["n_samples"], n_ch)
         if count == 0:
             raise HTTPException(404, "no such tile")
+        # The address names what may change: rev when holes were filled, n for a tile that is not full yet.
+        full = (index + 1) * TILE * FANOUT ** level <= r["n_samples"]
+        same = rev == r["rev"] and (r["feed"] is None or full or n == r["n_samples"])
         return Response(body, media_type="application/octet-stream", headers={
-            "Cache-Control": "public, max-age=31536000, immutable", "X-Count": str(count)})
+            "Cache-Control": "public, max-age=31536000, immutable" if same else "no-store", "X-Count": str(count)})
+
+    # ---- recordings that arrive piece by piece, see feed.py
+
+    @app.exception_handler(feed.Refused)
+    def _refused(_: Request, e: feed.Refused):
+        return JSONResponse({"detail": str(e), "n_samples": e.n}, status_code=409)
+
+    @app.post("/api/feeds")
+    def open_feed(body: NewFeed):
+        c = conn()
+        try:
+            return recording_json(feed.open_recording(c, s.rec_root, body.model_dump()))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        finally:
+            c.close()
+
+    @app.post("/api/feeds/{rec_id}/samples")
+    async def feed_samples(rec_id: str, start: int, request: Request):
+        """The body is float32, little endian, one row per sample."""
+        body = await request.body()
+
+        def work():
+            c = conn()
+            try:
+                return feed.add(c, s.rec_root, rec_or_404(c, rec_id), start, body)
+            except feed.Refused:
+                raise
+            except ValueError as e:
+                raise HTTPException(422, str(e))
+            finally:
+                c.close()
+        return await run_in_threadpool(work)
+
+    @app.post("/api/feeds/{rec_id}/close")
+    def close_feed(rec_id: str):
+        c = conn()
+        try:
+            return feed.close(c, rec_or_404(c, rec_id))
+        finally:
+            c.close()
+
+    @app.put("/api/feeds/{rec_id}/layers/{source}")
+    def feed_layer(rec_id: str, source: str, body: Layer):
+        if source == s.user:
+            raise HTTPException(403, f"{source} is the person labeling here; a feed cannot write that layer")
+        c = conn()
+        try:
+            return feed.set_layer(c, rec_or_404(c, rec_id), source, [e.model_dump() for e in body.events], body.colors)
+        finally:
+            c.close()
 
     @app.post("/api/recordings/{rec_id}/events", status_code=201)
     def create_event(rec_id: str, body: NewEvent):
@@ -206,7 +285,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     c.execute("UPDATE labels SET color=? WHERE dataset=? AND name=?",
                               (body.color, body.dataset, body.name))
             return [dict(x) for x in c.execute(
-                "SELECT name, color, ord FROM labels WHERE dataset=? ORDER BY ord", (body.dataset,))]
+                "SELECT name, color, ord, layer_only FROM labels WHERE dataset=? ORDER BY ord", (body.dataset,))]
         finally:
             c.close()
 

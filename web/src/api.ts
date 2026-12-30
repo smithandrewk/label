@@ -1,4 +1,4 @@
-export interface Label { name: string; color: string; ord: number }
+export interface Label { name: string; color: string; ord: number; layer_only: number }
 
 export interface Ev {
   id: string; recording_id: string; source: string; label: string;
@@ -10,6 +10,8 @@ export interface RecordingSummary {
   sample_rate_hz: number; channels: string[]; n_samples: number; duration_ns: number;
   clock: "wall" | "synthetic"; start_ns: number; levels: number;
   duplicate_of: string | null; origin: string | null;
+  feed: "open" | "closed" | null; // open: still growing at its end
+  rev: number; tz: string | null; approx: string | null;
   event_counts?: Record<string, number>;
 }
 

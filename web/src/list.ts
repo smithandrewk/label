@@ -38,13 +38,16 @@ function row(r: RecordingSummary) {
   const counts = Object.entries(r.event_counts ?? {}).map(([s, n]) => `<span class="pill">${esc(s)} ${n}</span>`).join(" ");
   return `<tr data-id="${r.id}" tabindex="0"><td>${esc(r.dataset)}</td><td><b>${esc(r.subject)}</b></td>
     <td>${esc(r.name)}${r.duplicate_of ? ` <span class="pill warn" title="Opening samples match ${r.duplicate_of}">duplicate</span>` : ""}</td>
-    <td class="num">${fmtDur(r.n_samples / r.sample_rate_hz)}</td>
-    <td class="muted">${r.sample_rate_hz} Hz · ${r.channels.length} ch${r.clock === "synthetic" ? " · no clock" : ""}</td><td>${counts}</td></tr>`;
+    <td class="num">${r.feed === "open" ? `<span class="pill">growing</span> ` : ""}${fmtDur(r.n_samples / r.sample_rate_hz)}</td>
+    <td class="muted">${r.sample_rate_hz} Hz · ${r.channels.length - (r.approx ? 1 : 0)} ch${r.clock === "synthetic" ? " · no clock" : ""}</td><td>${counts}</td></tr>`;
 }
 
-export async function listOrder(): Promise<string[]> {
+/** The recordings j and k step through. When the filter hides the one that is open, its own dataset. */
+export async function listOrder(open: string): Promise<string[]> {
   const all = await api.recordings();
   let f: { dataset?: string; subject?: string } = {};
   try { f = JSON.parse(sessionStorage.getItem(KEY) || "{}"); } catch { /* no storage */ }
-  return all.filter((r) => (!f.dataset || r.dataset === f.dataset) && (!f.subject || r.subject === f.subject)).map((r) => r.id);
+  const ids = all.filter((r) => (!f.dataset || r.dataset === f.dataset) && (!f.subject || r.subject === f.subject)).map((r) => r.id);
+  const own = all.find((r) => r.id === open)?.dataset;
+  return ids.includes(open) ? ids : all.filter((r) => r.dataset === own).map((r) => r.id);
 }

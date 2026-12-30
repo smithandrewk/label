@@ -7,8 +7,10 @@ Layout of one recording directory:
 
 Level k summarises FANOUT**k samples per bin. Levels are built until one tile
 holds the whole recording, so the coarsest level is always a single tile.
-A tile is TILE consecutive bins (or samples, at level 0) and never changes once
-written, so clients may cache it forever.
+A tile is TILE consecutive bins (or samples, at level 0). Once it is full it never
+changes, so clients may cache it forever; `rev` counts the exception, see write_samples.
+
+A hole is a sample that is NaN in every channel. A bin is NaN only when all of it is.
 """
 from __future__ import annotations
 
@@ -33,6 +35,45 @@ def n_levels(n: int) -> int:
     return levels
 
 
+def _reduce(prev: np.ndarray, cur: np.ndarray, b0: int, b1: int) -> None:
+    """Bins [b0, b1) of a level from the level below it: (n, c) samples or (n, c, 2) bins."""
+    step = CHUNK // FANOUT
+    for b in range(b0, b1, step):
+        block = np.asarray(prev[b * FANOUT:min(b1, b + step) * FANOUT])
+        at = np.arange(0, block.shape[0], FANOUT)
+        # fmin and fmax skip NaN, so a hole only shows in a bin that holds nothing else
+        cur[b:b + len(at), :, 0] = np.fmin.reduceat(block if block.ndim == 2 else block[..., 0], at, axis=0)
+        cur[b:b + len(at), :, 1] = np.fmax.reduceat(block if block.ndim == 2 else block[..., 1], at, axis=0)
+
+
+def write_samples(directory: Path, n: int, start: int, block: np.ndarray) -> tuple[int, int, int]:
+    """Put block at sample `start` of a recording of n samples. Past the end it makes the recording
+    longer. Before the end it only goes into holes: a sample that is there never changes.
+    Returns the new length, the new number of levels, and how many holes were filled."""
+    if not 0 <= start <= n:
+        raise ValueError(f"samples must start at or before the end ({n}), not at {start}")
+    m, c = block.shape
+    end = max(n, start + m)
+    raw = np.memmap(directory / "signal.f32", dtype=np.float32, mode="r+" if n else "w+", shape=(end, c))
+    old = min(m, n - start)
+    was = np.asarray(raw[start:start + old])
+    fill = np.isnan(was).all(axis=1) & ~np.isnan(block[:old]).all(axis=1)
+    raw[start:start + old][fill] = block[:old][fill]
+    raw[start + old:start + m] = block[old:]
+    raw.flush()
+    a, z, had, prev, n_k = start, start + m, n_levels(n), raw, end
+    for k in range(1, n_levels(end)):
+        n_k = math.ceil(n_k / FANOUT)
+        a, z = a // FANOUT, min(n_k, math.ceil(z / FANOUT))
+        cur = np.memmap(directory / f"L{k}.f32", dtype=np.float32, mode="r+" if k < had else "w+", shape=(n_k, c, 2))
+        if k >= had:            # a level the recording was too short for until now
+            a, z = 0, n_k
+        _reduce(prev, cur, a, z)
+        cur.flush()
+        prev = cur
+    return end, n_levels(end), int(fill.sum())
+
+
 def write_recording(directory: Path, signal: np.ndarray) -> int:
     """Write signal and its pyramid into directory. Returns the number of levels."""
     n, c = signal.shape
@@ -48,20 +89,7 @@ def write_recording(directory: Path, signal: np.ndarray) -> int:
         n_prev = prev.shape[0]
         n_k = math.ceil(n_prev / FANOUT)
         cur = np.memmap(directory / f"L{k}.f32", dtype=np.float32, mode="w+", shape=(n_k, c, 2))
-        step = CHUNK - CHUNK % FANOUT
-        for s in range(0, n_prev, step):
-            block = np.asarray(prev[s:s + step])
-            lo = block if block.ndim == 2 else block[..., 0]
-            hi = block if block.ndim == 2 else block[..., 1]
-            m = block.shape[0]
-            full = m - m % FANOUT
-            b0 = s // FANOUT
-            if full:
-                cur[b0:b0 + full // FANOUT, :, 0] = lo[:full].reshape(-1, FANOUT, c).min(axis=1)
-                cur[b0:b0 + full // FANOUT, :, 1] = hi[:full].reshape(-1, FANOUT, c).max(axis=1)
-            if m % FANOUT:
-                cur[b0 + full // FANOUT, :, 0] = lo[full:].min(axis=0)
-                cur[b0 + full // FANOUT, :, 1] = hi[full:].max(axis=0)
+        _reduce(prev, cur, 0, n_k)
         cur.flush()
         prev = cur
     return levels
@@ -76,7 +104,7 @@ class Store:
 
     def __init__(self, root: Path, max_open: int = 64):
         self.root = root
-        self._maps: OrderedDict[tuple[str, int], np.memmap] = OrderedDict()
+        self._maps: OrderedDict[tuple[str, int, int], np.memmap] = OrderedDict()
         self._max_open = max_open
         self._lock = Lock()
 
@@ -84,7 +112,7 @@ class Store:
         return self.root / rec_id
 
     def _map(self, rec_id: str, level: int, n: int, c: int) -> np.memmap:
-        key = (rec_id, level)
+        key = (rec_id, level, n)        # n too: a growing recording needs a longer map
         with self._lock:
             m = self._maps.get(key)
             if m is not None:

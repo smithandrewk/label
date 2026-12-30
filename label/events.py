@@ -66,25 +66,28 @@ def duration_ns(rec) -> int:
     return round(rec["n_samples"] * 1e9 / rec["sample_rate_hz"])
 
 
-def _validate(conn, rec, label: str, start_ns: int, end_ns: int) -> None:
+def _validate(conn, rec, label: str, start_ns: int, end_ns: int, layer: bool = False) -> None:
     if not isinstance(start_ns, int) or not isinstance(end_ns, int):
         raise Invalid("start_ns and end_ns must be integers")
     if not 0 <= start_ns < end_ns <= duration_ns(rec):
         raise Invalid(f"event [{start_ns}, {end_ns}) is outside the recording or empty")
     if not label:
         raise Invalid("label is required")
-    _ensure_label(conn, rec["dataset"], label)
+    _ensure_label(conn, rec["dataset"], label, layer)
 
 
 PALETTE = ["#d1495b", "#2e86ab", "#3b8f4f", "#e09f3e", "#7b4ea3", "#1f9e89", "#c4573a", "#5c6ac4"]
 
 
-def _ensure_label(conn, dataset: str, name: str) -> None:
-    if conn.execute("SELECT 1 FROM labels WHERE dataset=? AND name=?", (dataset, name)).fetchone():
+def _ensure_label(conn, dataset: str, name: str, layer: bool = False) -> None:
+    row = conn.execute("SELECT layer_only FROM labels WHERE dataset=? AND name=?", (dataset, name)).fetchone()
+    if row:
+        if row["layer_only"] and not layer:
+            conn.execute("UPDATE labels SET layer_only=0 WHERE dataset=? AND name=?", (dataset, name))
         return
     n = conn.execute("SELECT COUNT(*) FROM labels WHERE dataset=?", (dataset,)).fetchone()[0]
-    conn.execute("INSERT INTO labels (dataset, name, color, ord) VALUES (?,?,?,?)",
-                 (dataset, name, PALETTE[n % len(PALETTE)], n))
+    conn.execute("INSERT INTO labels (dataset, name, color, ord, layer_only) VALUES (?,?,?,?,?)",
+                 (dataset, name, PALETTE[n % len(PALETTE)], n, int(layer)))
 
 
 def get(conn, event_id: str) -> dict | None:
@@ -92,10 +95,10 @@ def get(conn, event_id: str) -> dict | None:
 
 
 def insert(conn, rec_id: str, source: str, label: str, start_ns: int, end_ns: int,
-           note: str | None, by: str, op: str = "create") -> dict:
+           note: str | None, by: str, op: str = "create", layer: bool = False) -> dict:
     """Insert inside an open transaction."""
     rec = _recording(conn, rec_id)
-    _validate(conn, rec, label, start_ns, end_ns)
+    _validate(conn, rec, label, start_ns, end_ns, layer)
     t = now()
     ev = {"id": "ev_" + uuid.uuid4().hex[:16], "recording_id": rec_id, "source": source,
           "label": label, "start_ns": start_ns, "end_ns": end_ns, "note": note, "version": 1,
