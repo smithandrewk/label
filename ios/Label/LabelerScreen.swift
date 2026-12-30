@@ -47,7 +47,11 @@ struct LabelerScreen: View {
         .alert("New label", isPresented: $naming) {
             TextField("What happened", text: $newName).textInputAutocapitalization(.never)
             Button("Cancel", role: .cancel) {}
-            Button("Add") { if let n = model.addTag(newName), relabeling { model.relabel(n); relabeling = false } }
+            Button(relabeling ? "Use it" : "Start it") {
+                guard let n = model.addTag(newName) else { return }
+                if relabeling { model.relabel(n); relabeling = false }
+                else if !model.marks.contains(where: { $0.label == n }) { model.mark(n, at: playhead.sample) }
+            }
         }
         .sheet(isPresented: $going) { jump }
         .sensoryFeedback(.impact(weight: .medium), trigger: model.marks)
@@ -207,6 +211,22 @@ struct LabelerScreen: View {
     }
 
     private var chips: some View {
+        HStack(spacing: 8) {
+            names
+            Button { newName = ""; naming = true } label: {     // beside the row, so it never slides out of reach
+                Group {
+                    if model.tags.isEmpty { Label("New label", systemImage: "plus").font(.body.weight(.medium)).frame(maxWidth: .infinity) }
+                    else { Image(systemName: "plus").font(.headline).frame(width: 50) }
+                }
+                .frame(height: 50).background(Color(Ink.outside), in: .rect(cornerRadius: 14)).contentShape(.rect)
+            }
+            .accessibilityLabel("New label")
+            .padding(.trailing, 12)
+        }
+        .foregroundStyle(Color(Ink.ink))
+    }
+
+    private var names: some View {
         ScrollViewReader { row in ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 if relabeling {
@@ -218,18 +238,10 @@ struct LabelerScreen: View {
                     } cancel: { model.cancelMark(t.name) }
                     .id(t.name)
                 }
-                Button { newName = ""; naming = true } label: {
-                    Label("New label", systemImage: "plus").font(.body.weight(.medium)).padding(.horizontal, 14).frame(height: 50)
-                        .background(Color(Ink.outside), in: .rect(cornerRadius: 14))
-                }
             }
-            .foregroundStyle(Color(Ink.ink))
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
         }
         .scrollIndicators(.hidden)
-        .onChange(of: model.tags.count) { old, new in
-            if new > old, let t = model.tags.last { Task { withAnimation(.snappy(duration: 0.2)) { row.scrollTo(t.name, anchor: .center) } } }
-        }
         .task {     // one that was still going when the recording was closed; the row has to be laid out first
             try? await Task.sleep(for: .milliseconds(50))
             if let m = model.marks.last { row.scrollTo(m.label, anchor: .center) }
