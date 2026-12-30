@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 
@@ -11,6 +12,8 @@ final class Playhead {
     fileprivate(set) var whole = false
     /// What can be done with the selected label where the playhead is.
     fileprivate(set) var can = Can()
+    /// How many events of the read only layer that is selected are on screen.
+    fileprivate(set) var near = 0
     struct Can: Equatable { var split = false, start = false, end = false }
     @ObservationIgnored weak var canvas: Timeline?
     @ObservationIgnored var fitHeight = UserDefaults.standard.object(forKey: "fitHeight") as? Bool ?? true {
@@ -64,7 +67,8 @@ final class Timeline: UIView, UIGestureRecognizerDelegate {
     var yRange: [ClosedRange<Double>] = []  // by channel, eased towards what is on screen
     var yMoving = false
     var yKnown = false
-    var frames: [Double] = []
+    private var frames: [Double] = []
+    private let timing = UserDefaults.standard.bool(forKey: "timing")
 
     init(_ model: Labeler, _ playhead: Playhead) {
         self.model = model
@@ -218,8 +222,14 @@ final class Timeline: UIView, UIGestureRecognizerDelegate {
         draw(&scene, renderer.glyphs, dt)
         renderer.draw(scene, in: metal, size: bounds.size)
         if !renderer.glyphs.settled() { dirty = true }
-        frames.append(CACurrentMediaTime() - t0)
-        if frames.count > 240 { frames.removeFirst(120) }
+        if timing {     // launch with -timing YES to see in the log what a frame costs
+            frames.append(CACurrentMediaTime() - t0)
+            if frames.count == 120 {
+                let ms = frames.sorted().map { $0 * 1000 }
+                Logger(subsystem: "label", category: "frames").notice("120 frames: median \(ms[60], format: .fixed(precision: 2)) ms, slowest \(ms[119], format: .fixed(precision: 2)) ms, \(scene.shapes.count) shapes, \(self.spp, format: .fixed(precision: 2)) samples per point")
+                frames = []
+            }
+        }
         report()
     }
 
@@ -233,6 +243,8 @@ final class Timeline: UIView, UIGestureRecognizerDelegate {
         if playhead.whole != whole { playhead.whole = whole }
         let can = Playhead.Can(split: model.canSplit(at: here), start: model.canStart(at: here), end: model.canEnd(at: here))
         if playhead.can != can { playhead.can = can }
+        let near = model.selected.map { $0.source == model.user ? 0 : onScreen($0.source).count } ?? 0
+        if playhead.near != near { playhead.near = near }
     }
 
     // MARK: fingers

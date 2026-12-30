@@ -61,6 +61,7 @@ Converters for other formats are small scripts that call `label.ingest`:
   `y` rebuilt from those events matches the file exactly. Reads `.pt` without
   installing torch (`label/ptfile.py`).
 - `scripts/demo.py`: synthetic recordings, for trying the app without data.
+- `scripts/demo_feed.py`: a synthetic recording of today that keeps growing.
 
 ## Recordings that grow
 
@@ -106,6 +107,10 @@ event. Tap an event first to pull its edges, or drag it in your own lane.
 In the lanes, short pieces that run together on screen are drawn only as tall as
 the share of the time they cover, so a few seconds here and there do not look
 like ten minutes.
+
+## iPhone
+
+`ios/` is a native app for labeling on the phone, see [ios/README.md](ios/README.md).
 
 ## Tests
 

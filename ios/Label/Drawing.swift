@@ -13,7 +13,8 @@ extension Timeline {
     private func arrange() -> (ruler: Double, name: UIFont) {
         let W = bounds.width, H = bounds.height, name = font(11, .semibold)
         let flat = H < 330, line = ceil(name.lineHeight)
-        stripRect = CGRect(x: 12, y: 6, width: max(1, W - 24), height: flat ? 30 : 46)
+        let side = max(12, safeAreaInsets.left, safeAreaInsets.right)
+        stripRect = CGRect(x: side, y: 6, width: max(1, W - 2 * side), height: flat ? 30 : 46)
         let ruler = line + 8
         var others = Set(model.events.values.lazy.filter { !$0.state.deleted }.map(\.source))
         others.remove(model.user)

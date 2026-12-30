@@ -198,14 +198,16 @@ struct LabelerScreen: View {
     /// What can be done now: labels to start and end, or what the selected one can take.
     private var tools: some View {
         Group {
-            if let e = model.selected, !relabeling { model.selectedIsMine ? AnyView(mine) : AnyView(theirs(e)) } else { chips }
+            if model.phase != .open { Color.clear }
+            else if let e = model.selected, !relabeling { model.selectedIsMine ? AnyView(mine) : AnyView(theirs(e)) }
+            else { chips }
         }
         .frame(height: flat ? 50 : 66)
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     }
 
     private var chips: some View {
-        ScrollView(.horizontal) {
+        ScrollViewReader { row in ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 if relabeling {
                     Button { relabeling = false } label: { Image(systemName: "xmark").font(.headline).frame(width: 44, height: 50) }.accessibilityLabel("Keep the label")
@@ -214,6 +216,7 @@ struct LabelerScreen: View {
                     Chip(tag: t, mark: relabeling ? nil : model.marks.first { $0.label == t.name }, on: relabeling && model.selected?.state.label == t.name, rec: rec, playhead: playhead) {
                         if relabeling { model.relabel(t.name); relabeling = false } else { model.mark(t.name, at: playhead.sample) }
                     } cancel: { model.cancelMark(t.name) }
+                    .id(t.name)
                 }
                 Button { newName = ""; naming = true } label: {
                     Label("New label", systemImage: "plus").font(.body.weight(.medium)).padding(.horizontal, 14).frame(height: 50)
@@ -224,6 +227,15 @@ struct LabelerScreen: View {
             .padding(.horizontal, 12)
         }
         .scrollIndicators(.hidden)
+        .task {     // one that was still going when the recording was closed; the row has to be laid out first
+            try? await Task.sleep(for: .milliseconds(50))
+            if let m = model.marks.last { row.scrollTo(m.label, anchor: .center) }
+        }
+        // it gets wider when it is started, and the button that ends it has to stay in sight
+        .onChange(of: model.marks) { old, new in
+            guard let m = new.last, !old.contains(m) else { return }
+            Task { withAnimation(.snappy(duration: 0.2)) { row.scrollTo(m.label, anchor: .center) } }       // once it has its new width
+        } }
     }
 
     private var mine: some View {
@@ -237,10 +249,9 @@ struct LabelerScreen: View {
     }
 
     private func theirs(_ e: Event) -> some View {
-        let near = playhead.canvas?.onScreen(e.source) ?? []
-        return bar {
+        bar {
             tool("Copy to mine", "plus.square.on.square") { model.copy([e]) }
-            if near.count > 1 { tool("Copy all \(near.count) here", "square.stack") { model.copy(playhead.canvas?.onScreen(e.source) ?? []) } }
+            if playhead.near > 1 { tool("Copy all \(playhead.near) here", "square.stack") { model.copy(playhead.canvas?.onScreen(e.source) ?? []) } }
             tool("Show it", "arrow.left.and.right") { playhead.canvas?.show(e.state) }
         }
     }
@@ -259,7 +270,7 @@ struct LabelerScreen: View {
         Button(action: f) {
             VStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 20, weight: .medium)).frame(height: 24)
-                Text(name).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                Text(name).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8).dynamicTypeSize(...DynamicTypeSize.xLarge)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(.rect)
         }

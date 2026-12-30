@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 /// Fingers on the real app, against a Label server with demo data (never a real one: these tests make and delete labels).
@@ -13,8 +14,9 @@ final class GestureTests: XCTestCase {
 
     override func setUp() async throws {
         continueAfterFailure = false
-        for r in try await get("/api/recordings") as! [[String: Any]] {     // start clean: only demo recordings
-            guard r["dataset"] as? String == "demo" else { throw XCTSkip("not a demo server") }
+        let all = try await get("/api/recordings") as! [[String: Any]]
+        guard all.allSatisfy({ $0["dataset"] as? String == "demo" }) else { throw XCTSkip("not a demo server") }
+        for r in all {      // start clean
             for e in try await mine(r["id"] as! String) { try await post("/api/events/\(e["id"]!)/delete", ["version": e["version"]!]) }
         }
         for l in ["walking", "eating"] { try await post("/api/labels", ["dataset": "demo", "name": l]) }
@@ -60,13 +62,16 @@ final class GestureTests: XCTestCase {
 
     // MARK: the app
 
-    private func open(_ extra: [String] = [], wait: Bool = true) async throws {
+    private func open(via: String? = nil) async throws {
         let id = try await today()
-        app.launchArguments = ["-server", server, "-place.\(id)", "\(8.2 * 3600 * 25) 30"] + extra
+        app.launchArguments = ["-server", via ?? server, "-place.\(id)", "\(8.2 * 3600 * 25) 30", "-timing", "YES"]
         app.launch()
         app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'recording:' AND label BEGINSWITH 'Today'")).firstMatch.tap()
-        if wait { XCTAssert(app.buttons["chip:walking"].waitForExistence(timeout: 10)) }
+        XCTAssert(app.buttons["chip:walking"].waitForExistence(timeout: 10))
         try await Task.sleep(for: .seconds(1))
+        // a label a failed test started is still going: that is how it should be, but not here
+        let left = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Do not mark'"))
+        while left.count > 0 { left.firstMatch.tap() }
     }
     private var canvas: XCUICoordinate { app.windows.firstMatch.coordinate(withNormalizedOffset: .zero) }
     private var signal: CGRect { app.otherElements["signal"].exists ? app.otherElements["signal"].frame : app.descendants(matching: .any)["signal"].firstMatch.frame }
@@ -121,6 +126,74 @@ final class GestureTests: XCTestCase {
         XCTAssertEqual(e[0]["start_ns"] as! Int, start)
         app.buttons["Redo"].tap()
         _ = try await saved("redone") { $0.count == 1 && $0[0]["end_ns"] as? Int == pulled }
+    }
+
+    func testHoldAndSlide() async throws {
+        try await open()
+        app.buttons["chip:walking"].tap(); slide(-100); app.buttons["chip:walking"].tap()
+        let e = try await saved("marked") { $0.count == 1 }[0]
+        let f = clip("walking").frame
+        at(f.midX, f.midY).press(forDuration: 0.6, thenDragTo: at(f.midX + 63, f.midY), withVelocity: 100, thenHoldForDuration: 0.3)
+        let m = try await saved("slid") { $0.first?["start_ns"] as? Int != e["start_ns"] as? Int }[0]
+        XCTAssertGreaterThan(m["start_ns"] as! Int, e["start_ns"] as! Int)
+        XCTAssertEqual((m["end_ns"] as! Int) - (m["start_ns"] as! Int), (e["end_ns"] as! Int) - (e["start_ns"] as! Int), "as long as before")
+        app.buttons["Label"].tap(); shot("06-relabel"); app.buttons["chip:smoking"].tap()
+        _ = try await saved("relabeled") { $0.first?["label"] as? String == "smoking" }
+    }
+
+    /// The phone loses the server, a label is made, the app is closed, and the label still gets there. Once.
+    func testOffline() async throws {
+        let line = try await Line(to: server)
+        try await open(via: "http://127.0.0.1:\(line.port)")
+        app.buttons["chip:walking"].tap()
+        line.cut = true
+        slide(-120)
+        app.buttons["chip:walking"].tap()
+        XCTAssert(app.descendants(matching: .any)["state"].firstMatch.waitForExistence(timeout: 20))
+        clip("walking").tap()
+        slide(60); app.buttons["End here"].tap()
+        try await Task.sleep(for: .seconds(1)); shot("40-offline")
+        let none = try await mine(today())
+        XCTAssertEqual(none.count, 0)
+        app.terminate()
+        app.launch()
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'kept on this phone'")).firstMatch.waitForExistence(timeout: 10))
+        try await Task.sleep(for: .seconds(1)); shot("41-offline-list")
+        line.cut = false
+        let e = try await saved("sent later") { $0.first?["version"] as? Int == 2 }
+        XCTAssertEqual(e.count, 1)
+        XCTAssertLessThan(Double((e[0]["end_ns"] as! Int) - (e[0]["start_ns"] as! Int)) / 1e9, 110)
+    }
+
+    func testAppSwitcherSeesNoSignal() async throws {
+        try await open()
+        XCUIDevice.shared.press(.home)
+        try await Task.sleep(for: .seconds(4))
+        app.activate()
+        try await Task.sleep(for: .seconds(1)); shot("50-back")
+        XCTAssert(app.buttons["chip:walking"].exists)
+    }
+
+    func testAStartedLabelSurvivesClosingTheApp() async throws {
+        try await open()
+        app.buttons["chip:eating"].tap()
+        app.terminate(); app.launch()
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'recording:' AND label BEGINSWITH 'Today'")).firstMatch.tap()
+        XCTAssert(app.buttons["Do not mark eating"].waitForExistence(timeout: 10))
+        try await Task.sleep(for: .seconds(1)); shot("51-still-going")
+        slide(-90)
+        app.buttons["chip:eating"].tap()
+        _ = try await saved("ended") { $0.count == 1 && $0[0]["label"] as? String == "eating" }
+    }
+
+    /// Keeps the signal moving at three zooms; what each frame costs is in the log.
+    func testMoving() async throws {
+        try await open()
+        let el = app.descendants(matching: .any)["signal"].firstMatch
+        for zoom in [1, 5, 0.03] {
+            if zoom != 1 { el.pinch(withScale: zoom, velocity: zoom > 1 ? 4 : -4) }
+            for i in 0..<6 { slide(i % 2 == 0 ? 250 : -250, speed: 1200) }
+        }
     }
 
     func testZoomAndLook() async throws {
@@ -178,5 +251,35 @@ final class GestureTests: XCTestCase {
         app.buttons["Add mine next to it"].tap()
         _ = try await saved("both") { $0.count == 2 }
         shot("31-both")
+    }
+}
+
+/// A wire between the app and the server that can be cut.
+private final class Line: @unchecked Sendable {
+    private let listener: NWListener, queue = DispatchQueue(label: "line"), target: NWEndpoint
+    private var open: [NWConnection] = []
+    var port: UInt16 { listener.port!.rawValue }
+    var cut = false { didSet { queue.sync { if cut { open.forEach { $0.cancel() }; open = [] } } } }
+
+    init(to server: String) async throws {
+        let u = URL(string: server)!
+        target = .hostPort(host: .init(u.host()!), port: .init(rawValue: UInt16(u.port!))!)
+        listener = try NWListener(using: .tcp)
+        listener.newConnectionHandler = { [weak self] a in
+            guard let self else { return }
+            if cut { return a.cancel() }
+            let b = NWConnection(to: target, using: .tcp)
+            open += [a, b]
+            for c in [a, b] { c.start(queue: queue) }
+            pass(a, b); pass(b, a)
+        }
+        listener.start(queue: queue)
+        while listener.port == nil || listener.port == 0 { try await Task.sleep(for: .milliseconds(20)) }
+    }
+    private func pass(_ a: NWConnection, _ b: NWConnection) {
+        a.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { d, _, done, error in
+            if let d, !d.isEmpty { b.send(content: d, completion: .contentProcessed { _ in }) }
+            if done || error != nil { a.cancel(); b.cancel() } else { self.pass(a, b) }
+        }
     }
 }
