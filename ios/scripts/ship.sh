@@ -12,6 +12,6 @@ fastlane beta 2>&1 | tee "$LOG" | grep -E "BUILD_NUMBER|error|\[!\]|SUCCEEDED"
 # so altool's own words decide.
 grep -qE "UPLOAD SUCCEEDED|Successfully uploaded" "$LOG" || { echo "upload failed, log: $LOG"; exit 1; }
 export BUNDLE_ID=$LABEL_BUNDLE_ID EXPECTED_BUILD=$(grep -oE "BUILD_NUMBER=[0-9]+" "$LOG" | tail -1 | cut -d= -f2)
-gems=$(ls -d "$HOME"/.local/share/fastlane/*/ | tail -1)
-export GEM_HOME=$gems GEM_PATH="$gems:$(brew --prefix fastlane)/libexec"
+# fastlane brings the gems the tool needs
+export GEM_PATH="$(brew --prefix fastlane)/libexec"
 /opt/homebrew/opt/ruby/bin/ruby "$ASC_TOOL" wait-build && /opt/homebrew/opt/ruby/bin/ruby "$ASC_TOOL" distribute
