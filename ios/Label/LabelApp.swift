@@ -106,6 +106,7 @@ struct RecordingsScreen: View {
     @State private var problem: String?
     @State private var loaded = false
     @State private var open: Summary?
+    @State private var leaving = false
     @AppStorage("dataset") private var dataset = ""
 
     private var datasets: [String] { all.map(\.dataset).reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
@@ -140,11 +141,17 @@ struct RecordingsScreen: View {
                         }
                     }
                     Section(connection.server.base.host() ?? "") {
-                        Button("Use another address", systemImage: "network") { home.leave() }
+                        Button("Use another address", systemImage: "network") { if connection.sync.waiting > 0 { leaving = true } else { home.leave() } }
                     }
                 } label: { Image(systemName: "ellipsis") }
                 .accessibilityLabel("More")
             }
+        }
+        .alert("Not everything is saved yet", isPresented: $leaving) {
+            Button("Stay", role: .cancel) {}
+            Button("Use another address") { home.leave() }
+        } message: {
+            Text("\(connection.sync.waiting) \(connection.sync.waiting == 1 ? "change has" : "changes have") not reached \(connection.server.base.host() ?? "Label"). They stay on this phone and are sent when you use that address again.")
         }
         .task { while !Task.isCancelled { if open == nil { await load() }; try? await Task.sleep(for: .seconds(problem == nil ? 30 : 4)) } }
         .fullScreenCover(item: $open, onDismiss: { Task { await load() } }) { r in

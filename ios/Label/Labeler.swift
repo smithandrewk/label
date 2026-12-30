@@ -13,6 +13,7 @@ final class Labeler {
     private(set) var rec: Summary?
     private(set) var user = ""
     private var serverTags: [Tag] = []
+    private var added: [String] = []        // made here: sent ones are not in serverTags until the next answer
     @ObservationIgnored private(set) var tiles: Tiles?
     @ObservationIgnored private let server: Server
 
@@ -102,9 +103,10 @@ final class Labeler {
     /// Every label, also ones the server has not heard of yet.
     var allTags: [Tag] {
         var tags = serverTags
-        for e in sync.ledger.kept.queue where e.dataset == rec?.dataset && e.kind == .addLabel {
-            if let i = tags.firstIndex(where: { $0.name == e.state.label }) { tags[i].layer_only = 0 }
-            else { tags.append(Tag(name: e.state.label, color: Self.palette[tags.count % Self.palette.count], ord: tags.count, layer_only: 0)) }
+        let waiting = sync.ledger.kept.queue.filter { $0.dataset == rec?.dataset && $0.kind == .addLabel }.map(\.state.label)
+        for name in added + waiting {
+            if let i = tags.firstIndex(where: { $0.name == name }) { tags[i].layer_only = 0 }
+            else { tags.append(Tag(name: name, color: Self.palette[tags.count % Self.palette.count], ord: tags.count, layer_only: 0)) }
         }
         return tags
     }
@@ -229,7 +231,10 @@ final class Labeler {
     func addTag(_ typed: String) -> String? {
         let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, let rec else { return nil }
-        if !tags.contains(where: { $0.name == name }) { sync.edit { $0.addLabel(name, dataset: rec.dataset) } }
+        if !tags.contains(where: { $0.name == name }) {
+            added.append(name)
+            sync.edit { $0.addLabel(name, dataset: rec.dataset) }
+        }
         return name
     }
 

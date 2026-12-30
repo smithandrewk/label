@@ -227,6 +227,9 @@ struct LabelerScreen: View {
             .padding(.horizontal, 12)
         }
         .scrollIndicators(.hidden)
+        .onChange(of: model.tags.count) { old, new in
+            if new > old, let t = model.tags.last { Task { withAnimation(.snappy(duration: 0.2)) { row.scrollTo(t.name, anchor: .center) } } }
+        }
         .task {     // one that was still going when the recording was closed; the row has to be laid out first
             try? await Task.sleep(for: .milliseconds(50))
             if let m = model.marks.last { row.scrollTo(m.label, anchor: .center) }

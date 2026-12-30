@@ -174,6 +174,23 @@ final class GestureTests: XCTestCase {
         XCTAssert(app.buttons["chip:walking"].exists)
     }
 
+    func testNewLabel() async throws {
+        try await open()
+        let name = "test \(Int.random(in: 1000...9999))"
+        let new = app.buttons["New label"]
+        let row = app.buttons["chip:walking"].frame.midY
+        for _ in 0..<3 where new.frame.maxX > signal.width { at(350, row).press(forDuration: 0.01, thenDragTo: at(60, row)) }
+        new.tap()
+        app.textFields.firstMatch.typeText(name)
+        app.buttons["Add"].tap()
+        let chip = app.buttons["chip:" + name]
+        XCTAssert(chip.waitForExistence(timeout: 3))
+        for _ in 0..<8 { XCTAssert(chip.exists, "stays once it is sent"); try await Task.sleep(for: .milliseconds(250)) }
+        shot("60-new-label")
+        chip.tap(); slide(-80); chip.tap()
+        _ = try await saved("with the new label") { $0.count == 1 && $0[0]["label"] as? String == name }
+    }
+
     func testAStartedLabelSurvivesClosingTheApp() async throws {
         try await open()
         app.buttons["chip:eating"].tap()
