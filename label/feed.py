@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 
 from . import events as ev
 from .db import now, tx
 from .ingest import check_header, check_samples
-from .store import write_samples
+from .store import filled, mend, write_samples
 
 
 class Refused(Exception):
@@ -35,6 +36,11 @@ def open_recording(conn, root: Path, h: dict):
     check_header(h, len(h["channels"]))
     if h.get("approx") and h["approx"] != h["channels"][-1]:
         raise ValueError("approx must name the last channel")
+    if h.get("tz"):
+        try:
+            ZoneInfo(h["tz"])
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError(f"tz must be a time zone like America/New_York, not {h['tz']!r}")
     with tx(conn):
         r = conn.execute("SELECT * FROM recordings WHERE dataset=? AND subject=? AND name=?",
                          (h["dataset"], h["subject"], h["name"])).fetchone()
@@ -49,9 +55,12 @@ def open_recording(conn, root: Path, h: dict):
                  h["start"]["clock"], int(h["start"]["ns"]), f"feed:{rec_id}", f"feed:{rec_id}", h.get("origin"),
                  now(), h.get("tz"), h.get("approx")))
             r = conn.execute("SELECT * FROM recordings WHERE id=?", (rec_id,)).fetchone()
-    same = (float(h["sample_rate_hz"]), h["channels"], int(h["start"]["ns"]), h.get("approx"))
-    if r["feed"] is None or same != (r["sample_rate_hz"], json.loads(r["channels"]), r["start_ns"], r["approx"]):
-        raise Refused(f"{h['dataset']}/{h['subject']}/{h['name']} is there already, and is not this feed's recording")
+        same = (float(h["sample_rate_hz"]), h["channels"], h["start"]["clock"], int(h["start"]["ns"]), h.get("approx"))
+        if r["feed"] is None or same != (r["sample_rate_hz"], json.loads(r["channels"]), r["clock"], r["start_ns"], r["approx"]):
+            raise Refused(f"{h['dataset']}/{h['subject']}/{h['name']} is there already, and is not this feed's recording")
+        if h.get("tz") != r["tz"]:      # only says how times are shown, so it may be put right
+            conn.execute("UPDATE recordings SET tz=? WHERE id=?", (h.get("tz"), r["id"]))
+            r = conn.execute("SELECT * FROM recordings WHERE id=?", (r["id"],)).fetchone()
     return r
 
 
@@ -71,10 +80,12 @@ def add(conn, root: Path, rec, start: int, body: bytes) -> dict:
             raise Refused(f"the recording ends at {n}; samples from {start} would leave a gap nobody explained", n)
         if r["feed"] == "closed" and start + len(block) > n:
             raise Refused("the recording is closed: its holes can be filled, its end does not move", n)
-        end, levels, filled = write_samples(root / rec["id"], n, start, block)
-        rev = r["rev"] + (filled > 0)
+        mended = mend(root / rec["id"], n, c) if n else False
+        end, levels, new = write_samples(root / rec["id"], n, start, block)
+        rev = r["rev"] + (new > 0 or mended)
         conn.execute("UPDATE recordings SET n_samples=?, levels=?, rev=? WHERE id=?", (end, levels, rev, rec["id"]))
-    return {"n_samples": end, "levels": levels, "rev": rev, "filled": filled}
+    filled(root / rec["id"])
+    return {"n_samples": end, "levels": levels, "rev": rev, "filled": new}
 
 
 def close(conn, rec) -> dict:

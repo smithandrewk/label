@@ -15,6 +15,7 @@ A hole is a sample that is NaN in every channel. A bin is NaN only when all of i
 from __future__ import annotations
 
 import math
+import os
 import shutil
 from collections import OrderedDict
 from pathlib import Path
@@ -24,6 +25,7 @@ import numpy as np
 
 FANOUT = 8
 TILE = 1024
+FILLING = "filling"     # a note next to the signal, there while holes are being filled
 CHUNK = 1 << 20  # samples per write/reduce chunk; bounds memory on long recordings
 
 
@@ -58,10 +60,47 @@ def write_samples(directory: Path, n: int, start: int, block: np.ndarray) -> tup
     old = min(m, n - start)
     was = np.asarray(raw[start:start + old])
     fill = np.isnan(was).all(axis=1) & ~np.isnan(block[:old]).all(axis=1)
+    if fill.any():              # old samples are about to change: if this dies halfway, mend() has to know where
+        a, z = _unfinished(directory) or (start, start + old)
+        with open(directory / (FILLING + ".new"), "w") as f:
+            f.write(f"{min(a, start)} {max(z, start + old)}")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, directory / FILLING)
     raw[start:start + old][fill] = block[:old][fill]
     raw[start + old:start + m] = block[old:]
     raw.flush()
-    a, z, had, prev, n_k = start, start + m, n_levels(n), raw, end
+    _pyramid(directory, raw, n, start, start + m)
+    return end, n_levels(end), int(fill.sum())
+
+
+def _unfinished(directory: Path) -> tuple[int, int] | None:
+    try:
+        a, z = map(int, (directory / FILLING).read_text().split())
+    except FileNotFoundError:
+        return None
+    return a, z
+
+
+def mend(directory: Path, n: int, c: int) -> bool:
+    """Finish a fill that never got to its end: the levels above those samples may not know of them yet, and a
+    client may have cached a mixture. True if there was one, and then `rev` has to go up."""
+    span = _unfinished(directory)
+    if span:
+        raw = np.memmap(directory / "signal.f32", dtype=np.float32, mode="r+", shape=(n, c))
+        _pyramid(directory, raw, n, *span)
+    return span is not None
+
+
+def filled(directory: Path) -> None:
+    """Call once the new `rev` is committed."""
+    (directory / FILLING).unlink(missing_ok=True)
+
+
+def _pyramid(directory: Path, raw: np.ndarray, n: int, a: int, z: int) -> None:
+    """Bring every level up to date for samples [a, z) of raw. n is how long the recording was before."""
+    (end, c), had, prev = raw.shape, n_levels(n), raw
+    n_k = end
     for k in range(1, n_levels(end)):
         n_k = math.ceil(n_k / FANOUT)
         a, z = a // FANOUT, min(n_k, math.ceil(z / FANOUT))
@@ -71,7 +110,6 @@ def write_samples(directory: Path, n: int, start: int, block: np.ndarray) -> tup
         _reduce(prev, cur, a, z)
         cur.flush()
         prev = cur
-    return end, n_levels(end), int(fill.sum())
 
 
 def write_recording(directory: Path, signal: np.ndarray) -> int:

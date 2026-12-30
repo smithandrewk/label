@@ -63,6 +63,8 @@ def check_header(h: dict, n_channels: int) -> None:
     for key in ("dataset", "subject", "name", "sample_rate_hz", "channels", "start"):
         if key not in h:
             raise ValueError(f"header is missing {key!r}")
+    if not h["channels"]:
+        raise ValueError("header names no channels")
     if len(h["channels"]) != n_channels:
         raise ValueError(f"header names {len(h['channels'])} channels, signal has {n_channels}")
     if not h["sample_rate_hz"] > 0:

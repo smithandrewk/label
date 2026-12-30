@@ -50,6 +50,7 @@ export class Labeler {
   private undoStack: Op[] = [];
   private redoStack: Op[] = [];
   private saving = 0;
+  private looking = false;
   private saves = 0; // counts every save, so an answer that was on its way meanwhile is not taken for news
   private vis = 1; // channels that are drawn; the last one may only say which samples are averages
   private look = 0;
@@ -169,9 +170,12 @@ export class Labeler {
 
   /** What came in since: samples at the end, holes filled, the feed's layers, labels made on another screen. */
   private async more() {
+    if (this.looking || this.saving) return; // an answer from the middle of a save may be older than the save
     const saves = this.saves;
     let r: Recording;
+    this.looking = true;
     try { r = await api.recording(this.rec.id); } catch { return; } // next time
+    finally { this.looking = false; }
     if (this.disposed || this.saving || saves !== this.saves || this.mode.kind !== "idle") return;
     const was = this.rec, whole = this.v0 <= 0 && this.v1 >= was.n_samples;
     if (r.n_samples !== was.n_samples || r.rev !== was.rev || r.levels !== was.levels) {
@@ -844,7 +848,7 @@ export class Labeler {
         await this.reloadEvents();
       }
       return null;
-    } finally { this.saving--; this.invalidate(); }
+    } finally { this.saving--; this.saves++; this.invalidate(); }
   }
 
   private async reloadEvents() {
@@ -885,6 +889,7 @@ export class Labeler {
 
   private async undo() {
     const op = this.undoStack.pop(); if (!op) return;
+    if ((op.t === "copy" ? op.ids : [op.id]).some((id) => !this.events.has(id))) { this.flash("That event was deleted on another screen."); this.invalidate(); return; }
     const v = (id: string) => this.events.get(id)!.version;
     let ok = true;
     if (op.t === "create") ok = !!this.put(await this.guard(api.remove(op.id, v(op.id))));
@@ -897,6 +902,7 @@ export class Labeler {
 
   private async redo() {
     const op = this.redoStack.pop(); if (!op) return;
+    if ((op.t === "copy" ? op.ids : [op.id]).some((id) => !this.events.has(id))) { this.flash("That event was deleted on another screen."); this.invalidate(); return; }
     const v = (id: string) => this.events.get(id)!.version;
     let ok = true;
     if (op.t === "create") ok = !!this.put(await this.guard(api.restore(op.id, v(op.id))));

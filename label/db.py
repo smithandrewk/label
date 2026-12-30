@@ -97,18 +97,30 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _script(conn, sql: str) -> None:
+    """executescript() would commit the transaction we are in."""
+    statement = ""
+    for line in sql.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+
+
 def init(path: Path) -> None:
     conn = connect(path)
     try:
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            conn.executescript(
-                f"BEGIN; {SCHEMA} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;")
-        while version in MIGRATIONS:
-            conn.executescript(f"BEGIN; {MIGRATIONS[version]} PRAGMA user_version={version + 1}; COMMIT;")
-            version += 1
-        if version not in (0, SCHEMA_VERSION):
-            raise RuntimeError(f"database schema {version}, this code expects {SCHEMA_VERSION}")
+        with tx(conn):          # the version is read under the write lock: another process may be at the same thing
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                _script(conn, SCHEMA)
+                version = SCHEMA_VERSION
+            while version in MIGRATIONS:
+                _script(conn, MIGRATIONS[version])
+                version += 1
+            if version != SCHEMA_VERSION:
+                raise RuntimeError(f"database schema {version}, this code expects {SCHEMA_VERSION}")
+            conn.execute(f"PRAGMA user_version={version}")
     finally:
         conn.close()
 

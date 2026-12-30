@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from label import db
 from label.app import Settings, create_app
 from label.ingest import ingest
+from label import store
 from label.store import n_levels, write_recording, write_samples
 
 from test_label import header, synth
@@ -166,3 +167,45 @@ def test_old_database_is_carried_over(tmp_path):
     r = web.get("/api/recordings/r").json()
     assert (r["feed"], r["rev"], r["name"], r["events"][0]["id"], r["labels"][0]["layer_only"]) == (None, 0, "n", "e", 0)
     db.init(s.db_path)          # and once is enough
+
+
+@pytest.mark.parametrize("dies_in", ["_pyramid", "n_levels"])
+def test_a_fill_that_died_halfway_is_finished(app, tmp_path, monkeypatch, dies_in):
+    """The samples are in, the levels above them or the new rev are not. A client may have cached what it saw."""
+    web, _ = app
+    sig = synth(20_000, 3)[:]
+    holes = sig.copy()
+    holes[100:3000] = np.nan
+    rid = web.post("/api/feeds", json={**header("grow"), "name": "died"}).json()["id"]
+    send(web, rid, 0, holes)
+    real, calls = getattr(store, dies_in), []
+
+    def die(*a):
+        calls.append(a)
+        if dies_in == "_pyramid" or len(calls) == 3:        # after the levels, before the commit
+            raise RuntimeError("power cut")
+        return real(*a)
+    monkeypatch.setattr(store, dies_in, die)
+    with pytest.raises(RuntimeError):
+        send(web, rid, 100, sig[100:3000])
+    monkeypatch.setattr(store, dies_in, real)
+    got = send(web, rid, 20_000, sig[:10]).json()           # not even the same samples again
+    assert got["rev"] == 1
+    want = np.concatenate([sig, sig[:10]])
+    write_recording(tmp_path / "whole", want)
+    folder = next(tmp_path.glob(f"**/{rid}"))
+    for x, y in zip(files(folder, len(want), 3), files(tmp_path / "whole", len(want), 3)):
+        assert np.array_equal(x, y)
+    assert send(web, rid, 20_010, sig[:10]).json()["rev"] == 1
+
+
+def test_a_feed_can_put_its_time_zone_right_and_nothing_else(app):
+    web, _ = app
+    h = {**header("grow"), "name": "zone"}
+    assert web.post("/api/feeds", json={**h, "tz": "New York"}).status_code == 422
+    assert web.post("/api/feeds", json={**h, "channels": []}).status_code == 422
+    r = web.post("/api/feeds", json={**h, "tz": "America/Chicago"}).json()
+    assert web.get(f"/api/recordings/{r['id']}/tiles/0/0").status_code == 404      # nothing in it yet
+    assert web.post("/api/feeds", json={**h, "tz": "America/New_York"}).json()["tz"] == "America/New_York"
+    other = "synthetic" if h["start"]["clock"] == "wall" else "wall"
+    assert web.post("/api/feeds", json={**h, "start": {**h["start"], "clock": other}}).status_code == 409

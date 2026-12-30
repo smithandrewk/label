@@ -162,7 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             r = rec_or_404(c, rec_id)
         finally:
             c.close()
-        if not 0 <= level < r["levels"] or index < 0:
+        if not 0 <= level < r["levels"] or index < 0 or not r["n_samples"]:
             raise HTTPException(404, "no such tile")
         n_ch = len(json.loads(r["channels"]))
         body, count = store.tile(rec_id, level, index, r["n_samples"], n_ch)
