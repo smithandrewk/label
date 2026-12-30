@@ -1,0 +1,12 @@
+*.xcodeproj/
+Label/Info.plist
+Signing.xcconfig
+fastlane/.env
+fastlane/report.xml
+fastlane/README.md
+build/
+*.ipa
+*.dSYM.zip
+*.mobileprovision
+*.cer
+*.p8

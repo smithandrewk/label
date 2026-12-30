@@ -1,0 +1,58 @@
+# Builds the app and puts it on TestFlight, without a password prompt. Everything personal comes from
+# fastlane/.env (not in git), see .env.example.
+opt_out_usage
+default_platform(:ios)
+
+PROJECT = "Label.xcodeproj"
+PROFILE = "Label App Store (CI)"
+
+def need(key)
+  v = ENV[key].to_s
+  UI.user_error!("#{key} is missing, see fastlane/.env.example") if v.empty?
+  v
+end
+
+def asc_key
+  app_store_connect_api_key(key_id: need("ASC_KEY_ID"), issuer_id: need("ASC_ISSUER_ID"),
+                            key_filepath: need("ASC_KEY_PATH"), duration: 1200, in_house: false)
+end
+
+# A keychain of its own, unlocked here, so signing also works in a session without a screen.
+def unlock
+  kc, pw = File.expand_path(need("SIGNING_KEYCHAIN")).shellescape, need("SIGNING_KEYCHAIN_PASSWORD").shellescape
+  sh("security create-keychain -p #{pw} #{kc}", log: false) unless File.exist?(File.expand_path(need("SIGNING_KEYCHAIN")))
+  sh("security unlock-keychain -p #{pw} #{kc}", log: false)
+  sh("security set-keychain-settings -lut 21600 #{kc}", log: false)
+  listed = sh("security list-keychains -d user", log: false).scan(/"([^"]+)"/).flatten
+  unless listed.include?(File.expand_path(need("SIGNING_KEYCHAIN")))
+    sh("security list-keychains -d user -s #{kc} #{listed.map(&:shellescape).join(' ')}", log: false)
+  end
+  sh("security set-key-partition-list -S apple-tool:,apple: -s -k #{pw} #{kc} >/dev/null 2>&1; true", log: false)
+end
+
+def archive(key, number)
+  sh("cd .. && xcodegen generate")
+  unlock
+  get_certificates(api_key: key, keychain_path: File.expand_path(need("SIGNING_KEYCHAIN")),
+                   keychain_password: need("SIGNING_KEYCHAIN_PASSWORD"), output_path: "/tmp/ios_signing")
+  unlock
+  get_provisioning_profile(api_key: key, app_identifier: need("LABEL_BUNDLE_ID"), provisioning_name: PROFILE, force: true, output_path: "/tmp/ios_signing")
+  build_app(project: PROJECT, scheme: "Label", output_directory: "build", xcargs: "CURRENT_PROJECT_VERSION=#{number}",
+            export_method: "app-store",
+            export_options: { method: "app-store", signingStyle: "manual", teamID: need("TEAM_ID"),
+                              provisioningProfiles: { need("LABEL_BUNDLE_ID") => PROFILE } })
+end
+
+platform :ios do
+  desc "Sign and archive, upload nothing"
+  lane(:build_only) { archive(asc_key, 1) }
+
+  desc "Build and upload to TestFlight"
+  lane :beta do
+    key = asc_key
+    number = latest_testflight_build_number(api_key: key, app_identifier: need("LABEL_BUNDLE_ID"), initial_build_number: 0) + 1
+    archive(key, number)
+    UI.message("BUILD_NUMBER=#{number}")
+    upload_to_testflight(api_key: key, app_identifier: need("LABEL_BUNDLE_ID"), skip_waiting_for_build_processing: true)
+  end
+end
